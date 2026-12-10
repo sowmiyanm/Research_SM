@@ -4,6 +4,19 @@ __pycache__/
 .DS_Store
 *.log
 *.xlsx
-__pycache__/
 data_cache/*.pkl
 data_cache/excel/
+data_cache/pead_result_dates.json
+probe_output/
+debug_xbrl/
+cron_run.log
+.~report_*.xlsx
+data_cache/index_closes.csv
+data_cache/quarterly_results.json
+data_cache_backup_*/
+data_cache_failed_*/
+
+# machine-specific / local
+data_cache/.cache_repair.json
+.claude/
+stock_screener.log

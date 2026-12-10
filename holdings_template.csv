@@ -1,0 +1,3 @@
+symbol,buy_price,qty,buy_date
+# Copy this file to holdings.csv and list your open positions, one per line.
+# Lines starting with # are ignored. Only symbol and buy_price are required.

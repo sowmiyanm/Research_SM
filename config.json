@@ -8,8 +8,8 @@
   "wma_slope_threshold_pct": 2.0,
   "corp_action_gap_threshold_pct": 30.0,
   "adjust_corporate_actions": true,
-  "adjust_negative_gaps_only": true,
-  "adjust_turnover_band": [0.2, 5.0],
+  "corp_action_overrides": {},
+  "_comment_corp_actions": "Splits, bonuses, rights and demergers come from NSE's corporate-actions CSV in corporate_actions/ (download: nseindia.com > Corporate Filings > Corporate Actions > Equity, refresh monthly). Prices before each ex-date are rescaled in memory. A >30% one-day move NSE does not list is a REAL move inside the file's date range, and UNEXPLAINED (kept off buy lists) after it. Fix a missing/wrong entry here: {\"TICKER\": {\"YYYY-MM-DD\": 0.5}} (0.5 = 1:1 bonus, 0.2 = 1:5 split, 1 = real move, no adjustment), or in corporate_actions/manual.csv.",
   "rs_trend_band": 3.0,
   "base_levels": {
     "pivot_lookback_weeks": 52,
@@ -56,5 +56,92 @@
     "exclude_corp_action": true,
     "top_n": 60,
     "_comment": "J-curve / Stage-1 reversal scanner (Turnaround sheet). Catches stocks emerging from a long decline (>= min_below_high_pct below 52w high) that have stopped falling near their 52w low (<= max_above_low_pct above it) with the 30WMA flat or rising. Status CONFIRMED = crossed into Stage 2 on a rising WMA (buy the breakout); WATCH = base still forming. All thresholds also default inside the code, so removing this block does not break the sheet."
+  },
+  "stage_analysis": {
+    "enabled": true,
+    "benchmark_name": "Nifty 500",
+    "sma_weeks": 30,
+    "rs_length": 30,
+    "rs_ma_length": 10,
+    "rs_timeframe": "W",
+    "slope_weeks": 4,
+    "slope_flat_pct": 1.0,
+    "vol_avg_weeks": 10,
+    "vol_confirm_x": 2.0,
+    "max_entry_ext_pct": 8.0,
+    "trail_buffer_pct": 2.0,
+    "min_adv_crore": 3,
+    "top_n": 0,
+    "require_rs_positive": true,
+    "replace_legacy_rs": true,
+    "_comment": "VC Stage Analysis (stage_analysis.py) -> 'Signals' sheet. Port of the Virtuclass Pine indicator: 30-week SMA + RS vs Nifty 500 = (C/C[30])/(N500/N500[30]) - 1, smoothed by a 10-period SMA. rs_timeframe 'W' = weekly-chart reading (30 weeks), 'D' = daily chart (30 days). top_n 0 = show all. require_rs_positive: only stocks with RS > 0 can be BUY/ADD (else NO-BUY); Shortlist and Turnaround buy tiers fail closed on RS. replace_legacy_rs: Report/Shortlist/Turnaround/PEAD RS columns use this same Pine RS vs Nifty 500 instead of the old Nifty-50 Mansfield RS. Put open positions in holdings.csv (symbol,buy_price) to get a Holdings sheet with SELL/TIGHTEN triggers."
+  },
+  "holdings_file": "holdings.csv",
+  "compounders": {
+    "enabled": true,
+    "quarters": 3,
+    "min_rev_yoy": 15.0,
+    "min_pat_yoy": 15.0,
+    "tier2_pct": 20.0,
+    "show_near_miss": true,
+    "_comment": "compounders.py -> 'Compounders' sheet + '★ VERY IMPORTANT BUY' at the top of the Action Plan. Compounder = revenue AND profit up >= min_rev_yoy / min_pat_yoy % vs the same quarter last year in EACH of the last `quarters` quarters. VIB = compounder + this week's BUY/ADD + RS>0 + inside the buy zone. History of flags: data_cache/compounder_history.json."
+  },
+  "action_plan": {
+    "risk_per_trade_inr": 10000,
+    "max_position_inr": 200000,
+    "min_stop_pct": 4.0,
+    "max_rows": 25,
+    "_comment": "action_plan.py -> 'Action Plan' (first sheet) and 'Guide' (last sheet). Qty for new buys = risk_per_trade_inr / (price - stop), capped at max_position_inr. Set these to match your own capital and risk tolerance."
+  },
+  "quarterly_results": {
+    "enabled": true,
+    "max_tickers_per_run": 400,
+    "recheck_days": 2,
+    "sweep_days": 30,
+    "due_after_qe_days": 98,
+    "max_workers": 3,
+    "delay_s": 0.3,
+    "strong_rev_yoy": 10.0,
+    "strong_pat_yoy": 20.0,
+    "weak_pat_yoy": -20.0,
+    "accel_pp": 5.0,
+    "_comment": "quarterly_results.py -> 'Results' sheet + Latest Result columns on Signals/Holdings + PEAD result dates. Source: NSE Integrated Filing - Financials (results from the Mar-2025 quarter onwards). First time, run: python3 quarterly_results.py --backfill. Daily runs only re-check tickers whose next result is due."
+  },
+  "sector_source": "kite",
+  "sector_merge": {"Electric Equipment": "Electrical Equipment"},
+  "_comment_sector_source": "kite = sector names from the Kite Screener export in fundamentals_drop/ (used on every sheet); metadata = the older Stock_Information/ticker_metadata.json sectors. sector_merge folds duplicate Kite names together.",
+  "fundamentals": {
+    "enabled": true,
+    "drop_dir": "fundamentals_drop",
+    "stale_days": 120,
+    "profit_growth_pass": 20.0, "profit_growth_red": 0.0,
+    "revenue_growth_pass": 10.0, "revenue_growth_red": 0.0,
+    "roe_pass": 15.0, "roe_red": 8.0,
+    "de_pass": 1.0, "de_red": 2.0,
+    "block_weak": false,
+    "aliases": {},
+    "_comment": "fundamentals.py. Drop a Kite Screener CSV (Kite web > Screener > All stocks > download) into fundamentals_drop/ each results season; the newest file is used. Adds Quality STRONG/OK/WEAK to Signals, Holdings, Shortlist (Why tag) and Sector 52W Highs. block_weak true = a WEAK stock can never be BUY/ADD (shows NO-BUY). aliases maps our ticker to Kite's symbol if a company was renamed, e.g. {\"HEG\": \"HEGRAPHITE\"}."
+  },
+  "sector_trends": {
+    "enabled": true,
+    "min_stocks": 5,
+    "near_high_pct": 5.0,
+    "hq_delivery_pct": 60.0,
+    "heatmap_days": 20,
+    "leading_near_high_pct": 30.0,
+    "emerging_delta_pp": 10.0,
+    "emerging_newhigh_pct": 10.0,
+    "highs_list_days": 5,
+    "highs_min_adv_crore": 3,
+    "_comment": "sector_trends.py -> 'Sector Trends' + 'Sector 52W Highs' sheets. Breadth = % of a sector's stocks within near_high_pct of their 52W high. LEADING >= leading_near_high_pct near highs & not falling; EMERGING = breadth +emerging_delta_pp vs 20d ago or >= emerging_newhigh_pct new highs in 5d; FADING = breadth -emerging_delta_pp. Recomputed from the price history each run, so daily runs show the trend without storing anything extra."
+  },
+  "pead": {
+    "enabled": true,
+    "window_days": 60,
+    "min_ear_pct": 5.0,
+    "min_volume_x": 2.0,
+    "min_adv_crore": 3,
+    "top_n": 60,
+    "_comment": "Post-earnings drift sheet (pead.py). Detach: set enabled=false, or delete the try-block in excel_generator.generate_report plus pead.py. All keys default inside the module."
   }
 }

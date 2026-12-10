@@ -27,12 +27,25 @@ from calculations import StockCalculator
 from excel_generator import ExcelReportGenerator
 from data_cache import DataCache
 
+# Always work from this script's folder, so `python /any/path/main.py` works from anywhere
+# (all data files — tickers.txt, config.json, data_cache/ ... — are relative to it).
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+# Windows consoles default to a legacy code page that cannot print ✓/✗/₹ — force UTF-8.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 # Setup logging
 logging.basicConfig(
+    force=True,      # nse_data_fetcher configures logging at import; without this the
+                     # log FILE handler below was silently ignored (stock_screener.log stayed empty)
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('stock_screener.log'),
+        logging.FileHandler('stock_screener.log', encoding='utf-8'),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -55,7 +68,7 @@ class StockScreener:
                 - incremental: Only fetch new data
             batch_size: Number of tickers to process in each batch
             max_workers: Maximum concurrent processing threads
-            skip_financials: Skip fetching quarterly financial results (saves ~3-5 min)
+            skip_financials: no longer used (kept so old command lines still work)
         """
         self.config = self._load_config(config_file)
         self.nse_fetcher = NSEDataFetcher()
@@ -230,17 +243,31 @@ class StockScreener:
             logger.info("  " + ', '.join(f"{t} ({v.date()})" for t, v in delisted[:20])
                         + ('...' if len(delisted) > 20 else ''))
 
-        if not (missing or stale or dupes or corrupt):
+        # Is the newest data as recent as it should be? ('stale' above only compares
+        # tickers with each other, so a run where NSE was unreachable for EVERY ticker
+        # used to say "All clear".)
+        behind = 0
+        if newest is not None:
+            now = datetime.now()
+            ref = now if now.hour >= 19 else now - timedelta(days=1)   # NSE publishes ~6-7 pm IST
+            expected = self.nse_fetcher._get_trading_dates(newest.to_pydatetime(), ref)
+            behind = len([d for d in expected if pd.Timestamp(d) > newest])
+            if behind:
+                logger.warning(f"DATA NOT CURRENT: newest prices are from {newest.date()}, "
+                               f"{behind} trading day(s) behind. NSE may not have published yet or was "
+                               f"unreachable — re-run later. The report reflects {newest.date()}.")
+
+        if not (missing or stale or dupes or corrupt or behind):
             extra = f" ({len(delisted)} delisted tickers ignored)" if delisted else ""
             logger.info(f"All clear — cache is complete, current and clean{extra}.")
 
-        return {'coverage': coverage, 'missing': missing, 'stale': stale,
+        return {'coverage': coverage, 'missing': missing, 'stale': stale, 'behind': behind,
                 'delisted': delisted, 'dupes': dupes, 'corrupt': corrupt, 'newest': newest}
 
     def _load_config(self, config_file):
         """Load configuration from JSON file"""
         try:
-            with open(config_file, 'r') as f:
+            with open(config_file, 'r', encoding='utf-8') as f:
                 config = json.load(f)
             logger.info(f"Configuration loaded from {config_file}")
             return config
@@ -252,7 +279,7 @@ class StockScreener:
         """Read tickers from text file, ignoring comments and blank lines"""
         tickers = []
         try:
-            with open(filename, 'r') as f:
+            with open(filename, 'r', encoding='utf-8') as f:
                 for line in f:
                     line = line.strip()
                     # Ignore comments and blank lines
@@ -266,6 +293,164 @@ class StockScreener:
         except Exception as e:
             logger.error(f"Error reading {filename}: {e}")
             return []
+
+    # Bump when the repair logic changes so it runs again once.
+    _REPAIR_VERSION = 1
+
+    def _repair_cache(self):
+        """One-off, self-healing cache repair. Runs when the holiday calendar or this
+        logic changes (fingerprint in data_cache/.cache_repair.json), else costs nothing.
+
+        1. Removes bars dated on a listed NSE holiday or a weekend. Older runs stamped
+           the previous session's file with the holiday's date ("phantom" bars that
+           repeated a day's price and volume). Diwali Muhurat sessions are also removed
+           by POLICY (they are listed as holidays): a one-hour session with thin volume
+           distorts volume averages and the weekly bar.
+        2. Re-fetches real trading days the whole universe is missing (days a wrong
+           holiday list used to skip), over the FULL history, not just 6 weeks.
+        A day NSE has no file for is retried on the next 2 runs, then accepted as
+        "no data" (so the repair can never re-run forever).
+        """
+        import hashlib
+        marker = os.path.join(self.cache.cache_dir, '.cache_repair.json')
+        hol = self.nse_fetcher.trading_holidays
+        fp = hashlib.sha1((str(self._REPAIR_VERSION) + ','.join(
+            sorted(d.strftime('%Y%m%d') for d in hol))).encode()).hexdigest()[:12]
+        attempts = 0
+        try:
+            with open(marker, encoding='utf-8') as f:
+                mk = json.load(f)
+            if mk.get('fingerprint') == fp:
+                if mk.get('complete', True):
+                    return
+                attempts = int(mk.get('attempts', 0))
+        except Exception:
+            pass
+
+        names = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(self.cache.cache_dir, '*.pkl')))
+        if not names:
+            return
+        logger.info("=" * 80)
+        logger.info(f"CACHE REPAIR (one-off, {len(names)} files): holiday bars and missing days")
+        logger.info("=" * 80)
+        hol_ts = {pd.Timestamp(d) for d in hol}
+        frames, changed, removed = {}, set(), Counter()
+        counts, firsts = Counter(), []
+        for n in names:
+            req = ['date', 'close'] if n == 'NIFTY_50' else None
+            df = self.cache.load_ticker_data(n, required_columns=req) if req else self.cache.load_ticker_data(n)
+            if df.empty or 'date' not in df.columns:
+                continue
+            df = df.copy()
+            df['date'] = pd.to_datetime(df['date']).dt.normalize()
+            bad = df['date'].isin(hol_ts) | (df['date'].dt.weekday >= 5)
+            if bad.any():
+                for d in df.loc[bad, 'date']:
+                    removed[d] += 1
+                df = df[~bad].reset_index(drop=True)
+                changed.add(n)
+            frames[n] = df
+            if n != 'NIFTY_50':
+                counts.update(set(df['date']))
+                firsts.append(df['date'].min())
+        if removed:
+            logger.warning("Removed holiday/weekend bars: " + ", ".join(
+                f"{d:%d-%b-%Y} ({c})" for d, c in sorted(removed.items())))
+
+        n_stock = len(firsts)
+        ok = True
+        if n_stock:
+            start = pd.Series(firsts).median()
+            newest = max(counts)
+            missing = [pd.Timestamp(d) for d in self.nse_fetcher._get_trading_dates(
+                       start.to_pydatetime(), newest.to_pydatetime())
+                       if counts.get(pd.Timestamp(d), 0) < 0.5 * n_stock]
+            if missing:
+                logger.warning(f"Re-fetching {len(missing)} trading day(s) missing across the universe: "
+                               + ", ".join(f"{d:%d-%b-%Y}" for d in missing))
+            for day in missing:
+                bhav = self.nse_fetcher._get_or_fetch_bhavcopy(day.to_pydatetime())
+                if bhav.empty:
+                    logger.warning(f"  {day:%d-%b-%Y}: NSE returned nothing - will retry next run")
+                    ok = False
+                    continue
+                rows = bhav.set_index('SYMBOL')
+                for n, df in frames.items():
+                    sym = 'NIFTYBEES' if n == 'NIFTY_50' else n
+                    if sym not in rows.index or df.empty or df['date'].min() > day or (df['date'] == day).any():
+                        continue
+                    r = rows.loc[sym]
+                    if isinstance(r, pd.DataFrame):
+                        r = r.iloc[0]
+                    new = {'date': day, 'close': pd.to_numeric(r.get('CLOSE_PRICE'), errors='coerce')}
+                    if n != 'NIFTY_50':
+                        new.update({
+                            'high': pd.to_numeric(r.get('HIGH_PRICE'), errors='coerce'),
+                            'low': pd.to_numeric(r.get('LOW_PRICE'), errors='coerce'),
+                            'traded_quantity': pd.to_numeric(r.get('TTL_TRD_QNTY'), errors='coerce'),
+                            'delivery_quantity': pd.to_numeric(r.get('DELIV_QTY'), errors='coerce')})
+                    frames[n] = (pd.concat([df, pd.DataFrame([new])], ignore_index=True)
+                                 .sort_values('date').reset_index(drop=True))
+                    changed.add(n)
+
+
+        for n in sorted(changed):
+            df = frames[n]
+            if n == 'NIFTY_50':
+                df = df[['date', 'close']]
+            if self.cache.save_ticker_data(n, df) is False:
+                ok = False
+        attempts += 1
+        give_up = not ok and attempts >= 3
+        logger.info(f"Cache repair: {len(changed)} file(s) rewritten"
+                    + ("" if ok else (" - some days still unavailable after 3 runs: accepted as "
+                                      "'no data' (if one is a holiday, add it to nse_holidays.json)"
+                                      if give_up else " - some days unavailable, will retry next run")))
+        try:
+            with open(marker, 'w', encoding='utf-8') as f:
+                json.dump({'fingerprint': fp, 'version': self._REPAIR_VERSION,
+                           'complete': ok or give_up, 'attempts': attempts,
+                           'done': datetime.now().isoformat(timespec='seconds')}, f)
+        except Exception as e:
+            logger.warning(f"Could not write {marker}: {e}")
+
+    def _universe_gap_dates(self, lookback_days=42, sample=60):
+        """Trading days in the last `lookback_days` that are missing for MOST of the cached
+        universe, i.e. a whole-market download that failed (not a thinly traded stock
+        that simply had no trades that day). Computed once per run from a sample."""
+        if getattr(self, '_gap_dates', None) is not None:
+            return self._gap_dates
+        self._gap_dates = set()
+        try:
+            names = [os.path.basename(p)[:-4] for p in glob.glob(os.path.join(self.cache.cache_dir, '*.pkl'))]
+            names = [n for n in names if n != 'NIFTY_50'][:sample]
+            counts, newest, n_ok = Counter(), None, 0
+            for n in names:
+                df = self.cache.load_ticker_data(n)
+                if df.empty:
+                    continue
+                d = pd.to_datetime(df['date']).dt.normalize()
+                counts.update(set(d))
+                newest = d.max() if newest is None else max(newest, d.max())
+                n_ok += 1
+            if not n_ok or newest is None:
+                return self._gap_dates
+            start = newest - timedelta(days=lookback_days)
+            for day in self.nse_fetcher._get_trading_dates(start.to_pydatetime(), newest.to_pydatetime()):
+                if counts.get(pd.Timestamp(day), 0) < 0.5 * n_ok:
+                    self._gap_dates.add(pd.Timestamp(day))
+            if self._gap_dates:
+                logger.warning(f"Re-fetching {len(self._gap_dates)} trading day(s) missing from the cache: "
+                               + ", ".join(d.strftime('%d-%b') for d in sorted(self._gap_dates)))
+        except Exception as e:
+            logger.debug(f"gap scan failed: {e}")
+        return self._gap_dates
+
+    def _earliest_recent_gap(self, ticker, latest_cached_date, lookback_days=42):
+        """Earliest whole-market gap day (see _universe_gap_dates) before this ticker's last
+        cached date, or None. Such a day is re-fetched so the hole gets filled."""
+        gaps = [d for d in self._universe_gap_dates(lookback_days) if d <= pd.Timestamp(latest_cached_date)]
+        return min(gaps).to_pydatetime() if gaps else None
 
     def _calculate_fetch_window(self, ticker=None):
         """
@@ -288,6 +473,15 @@ class StockScreener:
             if latest_cached_date:
                 # Incremental mode: fetch from last cached date
                 from_date = latest_cached_date + timedelta(days=1)
+                # ...or from the earliest MISSING trading day in the last ~6 weeks, so a day
+                # whose download failed during a catch-up is retried instead of leaving a
+                # permanent hole (fetched bhav copies are shared across tickers per run).
+                try:
+                    gap = self._earliest_recent_gap(ticker, latest_cached_date)
+                    if gap is not None and gap < from_date:
+                        from_date = gap
+                except Exception:
+                    pass
                 logger.info(f"Incremental mode: Fetching from {from_date.date()} to {to_date.date()}")
                 return from_date, to_date, True
 
@@ -328,8 +522,8 @@ class StockScreener:
             row = aug.get(ticker)
             if not row:
                 continue
-            pe = row.get('pe')
-            if pe is None or pd.isna(pe):
+            pe = pd.to_numeric(row.get('pe'), errors='coerce')
+            if pd.isna(pe) or pe <= 0:        # 0 / negative = loss-making or missing, not "cheap"
                 continue
             last_idx = df.index[-1]
             if 'pe_ratio' not in df.columns or pd.isna(df.at[last_idx, 'pe_ratio']):
@@ -360,7 +554,7 @@ class StockScreener:
                 # Already up to date, load from cache
                 cached_df = self.cache.load_ticker_data(ticker)
                 if not cached_df.empty:
-                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data)
+                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data, ticker=ticker)
                     return (ticker, processed_df, True, "Already up to date")
                 return (ticker, pd.DataFrame(), False, "No cached data")
 
@@ -375,7 +569,7 @@ class StockScreener:
                 # Try loading from cache
                 cached_df = self.cache.load_ticker_data(ticker)
                 if not cached_df.empty:
-                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data)
+                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data, ticker=ticker)
                     return (ticker, processed_df, True, "Using cached data")
                 return (ticker, pd.DataFrame(), False, "No data available")
 
@@ -386,7 +580,7 @@ class StockScreener:
             combined_df = self.cache.merge_new_data(ticker, new_df)
 
             # Process calculations
-            processed_df = self.calculator.process_ticker_data(combined_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data)
+            processed_df = self.calculator.process_ticker_data(combined_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data, ticker=ticker)
 
             return (ticker, processed_df, True, f"{len(new_df)} new records")
 
@@ -395,7 +589,7 @@ class StockScreener:
             try:
                 cached_df = self.cache.load_ticker_data(ticker)
                 if not cached_df.empty:
-                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data)
+                    processed_df = self.calculator.process_ticker_data(cached_df, nse_52w_data=nse_52w_data, nifty_df=nifty_df, promoter_data=promoter_data, financial_data=financial_data, ticker=ticker)
                     return (ticker, processed_df, True, f"Error but cached: {str(e)}")
             except Exception as fallback_err:
                 # `except Exception`, not a bare `except`: a bare clause also
@@ -449,7 +643,7 @@ class StockScreener:
                     # Process calculations
                     processed_df = self.calculator.process_ticker_data(
                         combined_df, nse_52w_data=ticker_52w, nifty_df=nifty_df,
-                        promoter_data=ticker_promoter, financial_data=ticker_financials)
+                        promoter_data=ticker_promoter, financial_data=ticker_financials, ticker=ticker)
                     processed_data[ticker] = processed_df
                 else:
                     # Try loading from cache
@@ -457,7 +651,7 @@ class StockScreener:
                     if not cached_df.empty:
                         processed_df = self.calculator.process_ticker_data(
                             cached_df, nse_52w_data=ticker_52w, nifty_df=nifty_df,
-                            promoter_data=ticker_promoter, financial_data=ticker_financials)
+                            promoter_data=ticker_promoter, financial_data=ticker_financials, ticker=ticker)
                         processed_data[ticker] = processed_df
             except Exception as e:
                 logger.error(f"Error processing {ticker}: {str(e)}")
@@ -481,37 +675,31 @@ class StockScreener:
             logger.error("No tickers to process. Exiting.")
             return
 
+        # Self-healing cache repair (only does work when the holiday list changed)
+        if self.mode != 'initial':
+            try:
+                self._repair_cache()
+            except Exception as e:
+                logger.warning(f"Cache repair skipped: {e}")
+
         # Read FNO tickers
         fno_tickers = set(self._read_ticker_file('fno_tickers.txt'))
 
-        # Fetch authoritative 52-week high/low + PE data from NSE quote API.
-        # When NSE is blocking (403) — common for non-India IPs — fall back to
-        # Yahoo Finance which serves 52W high/low without auth.
-        logger.info("Fetching 52-week high/low + fundamental data from NSE...")
-        nse_52w_data = self.nse_fetcher.fetch_52week_batch(tickers)
+        # 52-week high/low. NSE's quote API answers 403 to scripts (verified Dec-2026, also
+        # from an Indian home connection), which cost ~1 min per run, so Yahoo is used directly.
+        # Set "use_nse_quote_api": true in config.json to try NSE first again.
+        nse_52w_data = {}
+        if self.config.get('use_nse_quote_api', False):
+            logger.info("Fetching 52-week high/low from the NSE quote API...")
+            nse_52w_data = self.nse_fetcher.fetch_52week_batch(tickers)
         if not nse_52w_data:
-            logger.info("NSE 52-week fetch returned no data; falling back to Yahoo Finance...")
+            logger.info("Fetching 52-week high/low from Yahoo Finance...")
             nse_52w_data = self.nse_fetcher.fetch_52week_batch_yahoo(tickers)
 
-        # Fetch promoter + financial data in parallel (both are slow API calls)
-        from concurrent.futures import ThreadPoolExecutor as _TPE
-
-        def _fetch_promoter():
-            logger.info("Fetching promoter holding data from NSE...")
-            return self.nse_fetcher.fetch_promoter_holding_batch(tickers)
-
-        def _fetch_financials():
-            if self.skip_financials:
-                logger.info("Skipping financial results fetch (--skip-financials)")
-                return {}
-            logger.info("Fetching quarterly financial results from NSE...")
-            return self.nse_fetcher.fetch_financial_results_batch(tickers)
-
-        with _TPE(max_workers=2) as parallel_executor:
-            promoter_future = parallel_executor.submit(_fetch_promoter)
-            financial_future = parallel_executor.submit(_fetch_financials)
-            promoter_data = promoter_future.result()
-            financial_data = financial_future.result()
+        # Promoter holding and the old NSE financial-results feed are no longer fetched: the
+        # promoter API returns 404 and the results feed froze at the Dec-2024 quarter.
+        # Quarterly results now come from quarterly_results.py (NSE Integrated Filing).
+        promoter_data, financial_data = {}, {}
 
         # Determine the full-history window (used for any ticker with no cache yet,
         # regardless of mode). NOTE: is_incremental from this call is NOT a global
@@ -522,7 +710,29 @@ class StockScreener:
 
         # Fetch NIFTY 50 index data for relative strength calculation
         logger.info("Fetching NIFTY 50 data for relative strength...")
-        nifty_df = self.nse_fetcher.fetch_nifty_data(from_date=from_date, to_date=to_date)
+        # Incremental: the NIFTYBEES proxy used to be re-fetched over the full
+        # 730-day window on EVERY daily run (~500 bhav-copy downloads before the
+        # first ticker was touched). Fetch only the days after the cached tail.
+        nifty_cached = self.cache.load_ticker_data('NIFTY_50', required_columns=['date', 'close'])
+        nifty_from = from_date
+        if not nifty_cached.empty:
+            nifty_from = max(from_date, pd.to_datetime(nifty_cached['date']).max().to_pydatetime()
+                             + timedelta(days=1))
+            _g = [d for d in self._universe_gap_dates() if d.to_pydatetime() >= from_date]
+            if _g:
+                nifty_from = min(nifty_from, min(_g).to_pydatetime())
+        if nifty_from <= to_date:
+            nifty_new = self.nse_fetcher.fetch_nifty_data(from_date=nifty_from, to_date=to_date)
+        else:
+            nifty_new = pd.DataFrame()
+        if not nifty_cached.empty:
+            nifty_df = pd.concat([nifty_cached[['date', 'close']], nifty_new], ignore_index=True)
+            nifty_df['date'] = pd.to_datetime(nifty_df['date']).dt.normalize()
+            nifty_df = (nifty_df.drop_duplicates('date', keep='last').sort_values('date')
+                        .reset_index(drop=True))
+            nifty_df = nifty_df[nifty_df['date'] >= pd.Timestamp(from_date)].reset_index(drop=True)
+        else:
+            nifty_df = nifty_new
         if nifty_df.empty:
             # Try fetching from cache
             nifty_df = self.cache.load_ticker_data('NIFTY_50', required_columns=['date', 'close'])
@@ -536,6 +746,22 @@ class StockScreener:
         else:
             self.cache.save_ticker_data('NIFTY_50', nifty_df)
             logger.info(f"Fetched NIFTY 50: {len(nifty_df)} days")
+
+        # Benchmark for VC Stage Analysis (Pine: NSE:CNX500). Separate from the
+        # NIFTYBEES proxy above, which the legacy Mansfield RS still uses.
+        sa_cfg = self.config.get('stage_analysis', {})
+        self.benchmark_df = None
+        if sa_cfg.get('enabled', True):
+            bname = sa_cfg.get('benchmark_name', 'Nifty 500')
+            logger.info(f"Fetching {bname} history for VC Stage Analysis...")
+            try:
+                bdf = self.nse_fetcher.fetch_index_history(bname, from_date=from_date, to_date=to_date)
+                self.benchmark_df = bdf if not bdf.empty else None
+                if self.benchmark_df is not None:
+                    logger.info(f"{bname}: {len(bdf)} days "
+                                f"({bdf['date'].min().date()} → {bdf['date'].max().date()})")
+            except Exception as e:
+                logger.error(f"{bname} fetch failed: {e} — RS vs {bname} will be N/A")
 
         ticker_data = {}
         failed_tickers = []
@@ -633,11 +859,28 @@ class StockScreener:
 
             self._merge_marketlens_augment(ticker_data)
 
+            # Latest quarterly results from NSE (Integrated Filing). Only tickers
+            # whose next result is due are re-checked; capped per run. Never fatal.
+            if self.config.get('quarterly_results', {}).get('enabled', True):
+                try:
+                    import quarterly_results
+                    quarterly_results.refresh(list(ticker_data.keys()), self.config)
+                except Exception as e:
+                    logger.warning(f"Quarterly results refresh skipped: {e}")
+
             try:
+                # Name the report after the DATE OF THE DATA, not the day it was run: a Saturday
+                # run is Friday's report, and a run where NSE was unreachable doesn't masquerade
+                # as a fresh report (the Action Plan's catch-up logic relies on these names).
+                _newest = max(pd.to_datetime(df['date']).max() for df in ticker_data.values()
+                              if df is not None and not df.empty)
                 output_file = self.excel_generator.generate_report(
                     ticker_data,
                     fno_tickers,
-                    ticker_order=tickers  # Pass original ticker order
+                    output_filename=f"Delivery_Report_{_newest:%Y-%m-%d}.xlsx",
+                    ticker_order=tickers,  # Pass original ticker order
+                    benchmark_df=getattr(self, 'benchmark_df', None),
+                    holidays=self.nse_fetcher.trading_holidays,
                 )
                 logger.info(f"\n✓ Report generated successfully: {output_file}")
             except Exception as e:
@@ -672,7 +915,7 @@ class StockScreener:
 def main():
     """Entry point"""
     parser = argparse.ArgumentParser(
-        description='NSE Stock Screener - Delivery + Volume + 30WMA Analysis (OPTIMIZED)'
+        description='NSE stock screener: weekly Stage Analysis, RS vs Nifty 500, delivery, sectors, results → Excel report'
     )
     parser.add_argument(
         '--mode',
@@ -717,7 +960,7 @@ def main():
     parser.add_argument(
         '--skip-financials',
         action='store_true',
-        help='Skip fetching quarterly financial results (saves ~3-5 min)'
+        help='No longer needed (kept for old command lines)'
     )
 
     args = parser.parse_args()
@@ -737,6 +980,10 @@ def main():
             skip_financials=args.skip_financials
         )
 
+        if (is_monthly or args.clear_cache) and not screener._read_ticker_file('tickers.txt'):
+            logger.error("tickers.txt is missing or empty - refusing to clear the cache.")
+            sys.exit(2)
+
         if is_monthly:
             logger.info("=" * 80)
             logger.info("MONTHLY REBUILD — full 2-year history will be re-downloaded")
@@ -744,6 +991,11 @@ def main():
             logger.info("=" * 80)
             if not args.no_backup:
                 backup = screener._backup_cache()
+                if backup is None and os.path.isdir(screener.cache.cache_dir) \
+                        and os.listdir(screener.cache.cache_dir):
+                    logger.error("Backup FAILED (disk full? permissions?) — refusing to wipe the cache. "
+                                 "Free some space and re-run, or use --no-backup at your own risk.")
+                    sys.exit(2)
             logger.info("Clearing cache for a clean rebuild...")
             screener.cache.clear_cache()
 
@@ -756,8 +1008,9 @@ def main():
         # Safety net: if a monthly rebuild ended up with a badly incomplete
         # cache (process killed, network died, NSE blocked us), put the old
         # cache back rather than leaving a half-built one in place.
-        if is_monthly and backup and health:
-            if health['coverage'] < args.min_coverage:
+        if is_monthly and backup:
+            if not health or health['coverage'] < args.min_coverage:
+                health = health or {'coverage': 0.0}
                 logger.error(
                     f"Rebuild finished with only {health['coverage']:.1f}% coverage "
                     f"(minimum {args.min_coverage}%) — ROLLING BACK to the pre-rebuild cache."

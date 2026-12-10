@@ -17,8 +17,7 @@ from collections import OrderedDict, Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)   # configured by the entry point (main.py)
 
 
 def _make_session():
@@ -85,71 +84,58 @@ class NSEDataFetcher:
         # the trading-date count for the largest window in use.
         self._bhavcopy_cache_max = 700
         self.cache = OrderedDict()
+        self._empty_dates = set()     # dates that returned nothing this run (see _get_or_fetch_bhavcopy)
 
         # NSE Trading Holidays (update annually)
         # Source: https://www.nseindia.com/regulations/trading-holidays
+        # Official NSE circular (Dec 2024). Muhurat-session days are listed: their
+        # one-hour bhav copy is not a normal session.
         self.trading_holidays_2025 = {
-            datetime(2025, 1, 26),   # Republic Day
-            datetime(2025, 3, 14),   # Mahashivratri
-            datetime(2025, 3, 31),   # Holi
+            datetime(2025, 2, 26),   # Mahashivratri
+            datetime(2025, 3, 14),   # Holi
+            datetime(2025, 3, 31),   # Id-Ul-Fitr (Eid)
             datetime(2025, 4, 10),   # Mahavir Jayanti
             datetime(2025, 4, 14),   # Dr. Ambedkar Jayanti
             datetime(2025, 4, 18),   # Good Friday
             datetime(2025, 5, 1),    # Maharashtra Day
             datetime(2025, 8, 15),   # Independence Day
             datetime(2025, 8, 27),   # Ganesh Chaturthi
-            datetime(2025, 10, 2),   # Gandhi Jayanti
-            datetime(2025, 10, 21),  # Dussehra
-            datetime(2025, 11, 1),   # Diwali (Laxmi Pujan)
+            datetime(2025, 10, 2),   # Gandhi Jayanti / Dussehra
+            datetime(2025, 10, 21),  # Diwali Laxmi Pujan (Muhurat)
+            datetime(2025, 10, 22),  # Diwali Balipratipada
             datetime(2025, 11, 5),   # Guru Nanak Jayanti
             datetime(2025, 12, 25),  # Christmas
         }
 
-        # 2026 NSE Trading Holidays
-        # Source: https://www.nseindia.com/regulations/trading-holidays
-        # NOTE: Verify these dates against the official NSE calendar for 2026
+        # Official NSE circular NSE/CD/71962 (Dec 2025) + 15-Jan election closure.
         self.trading_holidays_2026 = {
+            datetime(2026, 1, 15),   # Maharashtra municipal elections
             datetime(2026, 1, 26),   # Republic Day
-            datetime(2026, 3, 3),    # Mahashivratri
-            datetime(2026, 3, 20),   # Holi
-            datetime(2026, 3, 30),   # Id-Ul-Fitr (Eid)
+            datetime(2026, 3, 3),    # Holi
+            datetime(2026, 3, 26),   # Shri Ram Navami
+            datetime(2026, 3, 31),   # Shri Mahavir Jayanti
             datetime(2026, 4, 3),    # Good Friday
             datetime(2026, 4, 14),   # Dr. Ambedkar Jayanti
             datetime(2026, 5, 1),    # Maharashtra Day
-            datetime(2026, 6, 5),    # Eid-Ul-Adha (Bakri Eid)
-            datetime(2026, 8, 15),   # Independence Day
-            datetime(2026, 8, 17),   # Ganesh Chaturthi
+            datetime(2026, 5, 28),   # Bakri Id
+            datetime(2026, 6, 26),   # Muharram
+            datetime(2026, 9, 14),   # Ganesh Chaturthi
             datetime(2026, 10, 2),   # Gandhi Jayanti
-            datetime(2026, 10, 9),   # Dussehra
-            datetime(2026, 10, 20),  # Diwali (Laxmi Pujan)
-            datetime(2026, 10, 21),  # Diwali Balipratipada
+            datetime(2026, 10, 20),  # Dussehra
+            datetime(2026, 11, 10),  # Diwali Balipratipada
             datetime(2026, 11, 24),  # Guru Nanak Jayanti
             datetime(2026, 12, 25),  # Christmas
         }
 
         # 2027 NSE Trading Holidays
-        # PROVISIONAL — NSE publishes the official list late in the preceding
-        # year. Festival dates here follow the standard almanac and should be
-        # checked against https://www.nseindia.com/regulations/trading-holidays
-        # once published. Getting one wrong is benign: the fetcher requests a
-        # bhav copy for that date, gets nothing back, and skips it. The cost is
-        # a wasted request, not wrong data.
+        # PROVISIONAL fallback (nse_holidays.json overrides it). Only near-certain
+        # dates: a date wrongly marked as a holiday is never fetched, while a
+        # missing holiday only costs one wasted request.
         self.trading_holidays_2027 = {
             datetime(2027, 1, 26),   # Republic Day
-            datetime(2027, 2, 21),   # Mahashivratri
-            datetime(2027, 3, 11),   # Holi
-            datetime(2027, 3, 19),   # Id-Ul-Fitr (Eid)
             datetime(2027, 3, 26),   # Good Friday
             datetime(2027, 4, 14),   # Dr. Ambedkar Jayanti
-            datetime(2027, 5, 26),   # Eid-Ul-Adha (Bakri Eid)
-            datetime(2027, 8, 15),   # Independence Day (Sunday)
-            datetime(2027, 9, 6),    # Ganesh Chaturthi
-            datetime(2027, 10, 2),   # Gandhi Jayanti
-            datetime(2027, 10, 8),   # Dussehra
-            datetime(2027, 11, 8),   # Diwali (Laxmi Pujan)
-            datetime(2027, 11, 9),   # Diwali Balipratipada
-            datetime(2027, 11, 13),  # Guru Nanak Jayanti
-            datetime(2027, 12, 25),  # Christmas (Saturday)
+            datetime(2027, 10, 29),  # Diwali (Laxmi Pujan)
         }
 
         # Combined holidays for all supported years
@@ -157,6 +143,28 @@ class NSEDataFetcher:
                                  | self.trading_holidays_2026
                                  | self.trading_holidays_2027)
         self._holiday_calendar_years = {2025, 2026, 2027}
+
+        # Editable list: nse_holidays.json (add next year there each December, no code change).
+        try:
+            import json as _json, os as _os
+            _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'nse_holidays.json')
+            if _os.path.exists(_p):
+                with open(_p) as _f:
+                    _h = _json.load(_f)
+                for _y, _days in _h.items():
+                    if not str(_y).isdigit():
+                        continue
+                    _yr = int(_y)
+                    # the json is the source of truth for any year it lists
+                    self.trading_holidays = {d for d in self.trading_holidays if d.year != _yr}
+                    for _d in _days:
+                        try:
+                            self.trading_holidays.add(datetime.strptime(_d.strip(), '%Y-%m-%d'))
+                        except ValueError:
+                            logger.warning(f"nse_holidays.json: ignoring bad date {_d!r} (use YYYY-MM-DD)")
+                    self._holiday_calendar_years.add(_yr)
+        except Exception as _e:
+            logger.warning(f"nse_holidays.json could not be read ({_e}) - using built-in holidays")
         self._warned_missing_holiday_years = set()
 
         # Weekends (Saturday=5, Sunday=6 are non-trading days)
@@ -247,10 +255,17 @@ class NSEDataFetcher:
             if date_key in self.cache:
                 self.cache.move_to_end(date_key)
                 return self.cache[date_key]
+            if date_key in self._empty_dates:
+                return pd.DataFrame()
 
         # Fetch OUTSIDE the lock — this is the slow part and must stay parallel.
         df = self._fetch_combined_bhavcopy(date)
 
+        if df.empty:
+            # Holiday, not yet published, or blocked: remember for THIS run so the other
+            # ~1,000 tickers don't each re-request it. The next run tries again.
+            with self._cache_lock:
+                self._empty_dates.add(date_key)
         if not df.empty:
             with self._cache_lock:
                 # Another thread may have inserted the same date while we were
@@ -321,10 +336,27 @@ class NSEDataFetcher:
                     # No delivery data available, set to 0
                     bhav_df['DELIV_QTY'] = 0
 
-            # Add date column
+            # The file's OWN trade date must match the date we asked for. On some
+            # holidays NSE answers the URL with the previous session's file; stamping
+            # it with the requested date created copied "phantom" bars (seen on
+            # 15-Jan, 26-Mar, 28-May, 26-Jun, 14-Sep, 10-Nov-2026 and 25-Dec-2024).
+            if 'DATE1' in bhav_df.columns and len(bhav_df):
+                file_dates = pd.to_datetime(bhav_df['DATE1'].astype(str).str.strip(),
+                                            format='%d-%b-%Y', errors='coerce').dropna().unique()
+                if not len(file_dates):
+                    # NSE changed the date format: fail SAFE (skip the day) rather than let
+                    # copied holiday files back in. Fix the format string above.
+                    logger.warning(f"{date.date()}: bhav copy DATE1 '{bhav_df['DATE1'].iloc[0]}' "
+                                   f"not in the expected DD-Mon-YYYY format - day skipped")
+                    return pd.DataFrame()
+                if len(file_dates) and pd.Timestamp(date).normalize() not in set(pd.to_datetime(file_dates)):
+                    logger.info(f"{date.date()}: NSE returned the file for "
+                                f"{pd.Timestamp(file_dates[0]).date()} - treated as a holiday")
+                    return pd.DataFrame()
             bhav_df['DATE1'] = date
 
-            # Select and rename columns we need
+            # Select and rename columns we need. (PREV_CLOSE is not restated on a
+            # split ex-date - AJMERA 14-Jan-2026 - so splits come from corp_actions.py.)
             required_cols = {
                 'SYMBOL': 'SYMBOL',
                 'CLOSE_PRICE': 'CLOSE_PRICE',
@@ -393,7 +425,7 @@ class NSEDataFetcher:
 
                         data.append({'SYMBOL': symbol, 'DELIV_QTY': deliv_qty})
 
-            except Exception as e:
+            except Exception:
                 continue
 
         return pd.DataFrame(data)
@@ -468,8 +500,7 @@ class NSEDataFetcher:
         logger.info(f"Fetching 52-week + fundamental data from NSE quote API for {len(tickers)} tickers...")
 
         # Use a dedicated session (not self.session) to avoid cookie conflicts
-        # when run in parallel - mirrors fetch_promoter_holding_batch and
-        # fetch_financial_results_batch, which already do this for the same
+        # when run in parallel - every API fetcher here builds its own session for the same
         # reason. Sharing self.session across ThreadPoolExecutor workers here
         # was a data race on the session's cookie jar.
         quote_session = _make_session()
@@ -555,8 +586,6 @@ class NSEDataFetcher:
             Dict mapping ticker -> {52w_high, 52w_low, 52w_high_date, 52w_low_date}
             PE and sector_pe will be absent (Yahoo's PE fields require a crumb).
         """
-        import math
-
         logger.info(f"Fetching 52-week high/low from Yahoo Finance for {len(tickers)} tickers...")
 
         yahoo_session = _make_session()
@@ -667,282 +696,6 @@ class NSEDataFetcher:
         else:
             logger.info(msg)
 
-    def fetch_promoter_holding_batch(self, tickers: List[str]) -> Dict[str, Dict]:
-        """
-        Fetch promoter shareholding data from NSE corp-info API.
-        Shows latest promoter % and quarter-over-quarter change.
-
-        Uses: /api/corp-info?symbol=X&corpType=shp&market=equities
-        Returns quarterly shareholding pattern with promoter %.
-
-        Args:
-            tickers: List of stock symbols
-
-        Returns:
-            Dict mapping ticker -> {promoter_pct, promoter_pct_prev, promoter_change, quarter}
-        """
-        logger.info(f"Fetching promoter holding data for {len(tickers)} tickers...")
-
-        # Use a dedicated session to avoid cookie conflicts when run in parallel
-        promo_session = _make_session()
-        try:
-            promo_session.get(self.base_url, headers=self.headers, timeout=10)
-        except Exception as e:
-            logger.warning(f"Could not establish NSE session for promoter data: {e}")
-            return {}
-
-        results = {}
-        failures = Counter()
-
-        def _fetch_single_promoter(symbol):
-            try:
-                time.sleep(0.15)  # Rate limiting
-                url = f"{self.base_url}/api/corp-info?symbol={symbol}&corpType=shp&market=equities"
-                response = promo_session.get(url, headers=self.headers, timeout=15)
-                if response.status_code != 200:
-                    failures[f"HTTP {response.status_code}"] += 1
-                if response.status_code == 200:
-                    data = response.json()
-
-                    if not data or not isinstance(data, dict):
-                        return symbol, None
-
-                    # Keys are quarter end dates like "31-Dec-2024", "31-Mar-2025"
-                    # Sort to get most recent quarters
-                    from datetime import datetime as dt
-                    quarters = []
-                    for date_key in data.keys():
-                        try:
-                            q_date = dt.strptime(date_key, "%d-%b-%Y")
-                            quarters.append((q_date, date_key))
-                        except ValueError:
-                            continue
-
-                    if not quarters:
-                        return symbol, None
-
-                    quarters.sort(reverse=True)  # Most recent first
-
-                    # Extract promoter % from latest quarter
-                    latest_key = quarters[0][1]
-                    latest_entries = data[latest_key]
-
-                    promoter_pct = None
-                    for entry in latest_entries:
-                        if 'Promoter & Promoter Group' in entry:
-                            try:
-                                promoter_pct = float(entry['Promoter & Promoter Group'].strip())
-                            except (ValueError, TypeError):
-                                pass
-                            break
-
-                    # Get previous quarter for change calculation
-                    promoter_pct_prev = None
-                    if len(quarters) >= 2:
-                        prev_key = quarters[1][1]
-                        prev_entries = data[prev_key]
-                        for entry in prev_entries:
-                            if 'Promoter & Promoter Group' in entry:
-                                try:
-                                    promoter_pct_prev = float(entry['Promoter & Promoter Group'].strip())
-                                except (ValueError, TypeError):
-                                    pass
-                                break
-
-                    promoter_change = None
-                    if promoter_pct is not None and promoter_pct_prev is not None:
-                        promoter_change = promoter_pct - promoter_pct_prev
-
-                    return symbol, {
-                        'promoter_pct': promoter_pct,
-                        'promoter_pct_prev': promoter_pct_prev,
-                        'promoter_change': promoter_change,
-                        'quarter': latest_key,
-                    }
-                return symbol, None
-            except Exception as e:
-                failures[type(e).__name__] += 1
-                logger.debug(f"Promoter data fetch failed for {symbol}: {e}")
-                return symbol, None
-
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(_fetch_single_promoter, t): t for t in tickers}
-            for future in as_completed(futures):
-                try:
-                    symbol, data = future.result()
-                    if data and data.get('promoter_pct') is not None:
-                        results[symbol] = data
-                except Exception as e:
-                    failures[f"future:{type(e).__name__}"] += 1
-
-        self._log_fetch_outcome("Promoter", len(results), len(tickers), failures)
-        return results
-
-    def fetch_financial_results_batch(self, tickers: List[str]) -> Dict[str, Dict]:
-        """
-        Fetch quarterly financial results from NSE XBRL filings.
-        Extracts profit after tax from the latest quarterly XBRL filing and computes YoY growth.
-
-        Note: This fetches 2 XBRL files per ticker (latest + same quarter last year),
-        so it's the slowest fetch operation. Runs with conservative concurrency.
-
-        Args:
-            tickers: List of stock symbols
-
-        Returns:
-            Dict mapping ticker -> {latest_profit, yoy_prev_profit, profit_growth_yoy, quarter}
-        """
-        logger.info(f"Fetching financial results for {len(tickers)} tickers...")
-
-        # Use a dedicated session to avoid cookie conflicts when run in parallel
-        fin_session = _make_session()
-        try:
-            fin_session.get(self.base_url, headers=self.headers, timeout=10)
-        except Exception as e:
-            logger.warning(f"Could not establish NSE session for financial data: {e}")
-            return {}
-
-        results = {}
-        failures = Counter()
-
-        def _extract_profit_from_xbrl(xbrl_url):
-            """Extract ProfitLossForPeriod from XBRL XML"""
-            try:
-                import re
-                response = fin_session.get(xbrl_url, headers=self.headers, timeout=15)
-                if response.status_code != 200:
-                    return None
-                content = response.text
-
-                # Capture both the value AND its contextRef, since a single XBRL
-                # doc typically contains the SAME tag multiple times under
-                # different contexts (current quarter, YTD/cumulative, prior
-                # year, consolidated vs standalone). Blindly taking the first
-                # match risks silently picking a YTD or prior-year figure and
-                # reporting it as "this quarter's profit", which would corrupt
-                # profit_growth_yoy with a bogus comparison.
-                tag_pattern = re.compile(
-                    r'<([a-zA-Z0-9:_]*ProfitLossForPeriod)\b[^>]*contextRef="([^"]+)"[^>]*>([^<]+)<',
-                    re.IGNORECASE
-                )
-                candidates = [(ctx, val) for _, ctx, val in tag_pattern.findall(content)]
-                if not candidates:
-                    return None
-
-                # Prefer a context that does NOT look like a cumulative/YTD or
-                # prior-year period - those keywords commonly appear in NSE
-                # XBRL contextRef ids (e.g. "OneD_PreviousYear", "Cumulative").
-                # Standalone > consolidated is NOT assumed here; only period
-                # scope is filtered, matching what the caller actually wants
-                # (this quarter's standalone reading of ProfitLossForPeriod).
-                exclude_kw = ('previousyear', 'prioryear', 'cumulative', 'ytd')
-                filtered = [(ctx, val) for ctx, val in candidates
-                            if not any(kw in ctx.lower() for kw in exclude_kw)]
-                chosen = filtered if filtered else candidates
-
-                if len(chosen) > 1:
-                    logger.debug(
-                        f"Multiple ProfitLossForPeriod contexts found in {xbrl_url}, "
-                        f"using first non-cumulative/non-prior-year match: {chosen[0][0]}"
-                    )
-
-                return float(chosen[0][1])
-            except Exception:
-                pass
-            return None
-
-        def _fetch_single_financials(symbol):
-            try:
-                time.sleep(0.15)  # Rate limiting
-                url = f"{self.base_url}/api/corporates-financial-results?index=equities&symbol={symbol}&period=Quarterly"
-                response = fin_session.get(url, headers=self.headers, timeout=15)
-                if response.status_code != 200:
-                    failures[f"HTTP {response.status_code}"] += 1
-                    return symbol, None
-
-                data = response.json()
-                if not data or not isinstance(data, list) or len(data) == 0:
-                    return symbol, None
-
-                # Prefer Consolidated results over Non-Consolidated
-                consolidated = [d for d in data if d.get('consolidated') == 'Consolidated']
-                non_consolidated = [d for d in data if d.get('consolidated') != 'Consolidated']
-                # Use consolidated if available, else fall back to non-consolidated
-                results_list = consolidated if consolidated else non_consolidated
-
-                if not results_list:
-                    return symbol, None
-
-                latest = results_list[0]
-                quarter_label = latest.get('relatingTo', '')
-                fin_year = latest.get('financialYear', '')
-                xbrl_url = latest.get('xbrl', '')
-
-                if not xbrl_url or xbrl_url == '-':
-                    return symbol, None
-
-                # Get profit from latest quarter
-                time.sleep(0.2)
-                latest_profit = _extract_profit_from_xbrl(xbrl_url)
-
-                # Find same quarter from EXACTLY one year earlier for YoY
-                # comparison. Matching on "any different financialYear" would
-                # silently accept a 2+ year-old quarter if the latest filing
-                # for the immediately preceding year is missing/delisted from
-                # the API response, understating or overstating growth against
-                # a period that isn't actually a year ago.
-                def _parse_start_year(fy):
-                    # financialYear is typically formatted like "2024-2025"
-                    try:
-                        return int(str(fy).split('-')[0].strip())
-                    except (ValueError, IndexError):
-                        return None
-
-                latest_start_year = _parse_start_year(fin_year)
-
-                yoy_prev_profit = None
-                for prev in results_list[1:]:
-                    prev_fin_year = prev.get('financialYear', '')
-                    prev_start_year = _parse_start_year(prev_fin_year)
-                    is_one_year_prior = (
-                        latest_start_year is not None and prev_start_year is not None
-                        and prev_start_year == latest_start_year - 1
-                    )
-                    if prev.get('relatingTo', '') == quarter_label and is_one_year_prior:
-                        prev_xbrl = prev.get('xbrl', '')
-                        if prev_xbrl and prev_xbrl != '-':
-                            time.sleep(0.2)
-                            yoy_prev_profit = _extract_profit_from_xbrl(prev_xbrl)
-                        break
-
-                profit_growth = None
-                if latest_profit is not None and yoy_prev_profit is not None and yoy_prev_profit != 0:
-                    profit_growth = ((latest_profit - yoy_prev_profit) / abs(yoy_prev_profit)) * 100
-
-                return symbol, {
-                    'latest_profit': latest_profit,
-                    'yoy_prev_profit': yoy_prev_profit,
-                    'profit_growth_yoy': profit_growth,
-                    'quarter': f"{quarter_label} ({fin_year})",
-                }
-            except Exception as e:
-                logger.debug(f"Financial data fetch failed for {symbol}: {e}")
-                return symbol, None
-
-        # Moderate concurrency — each ticker makes 2-3 HTTP requests
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = {executor.submit(_fetch_single_financials, t): t for t in tickers}
-            for future in as_completed(futures):
-                try:
-                    symbol, data = future.result()
-                    if data and data.get('latest_profit') is not None:
-                        results[symbol] = data
-                except Exception as e:
-                    failures[f"future:{type(e).__name__}"] += 1
-
-        self._log_fetch_outcome("Financial", len(results), len(tickers), failures)
-        return results
-
     def get_stock_data_batch(self, symbols: List[str], from_date=None, to_date=None) -> Dict[str, pd.DataFrame]:
         """
         Fetch historical stock data for multiple symbols in batch mode (OPTIMIZED)
@@ -1031,3 +784,136 @@ class NSEDataFetcher:
                 processed_results[symbol] = pd.DataFrame()
 
         return processed_results
+
+    # ══════════════════════════════════════════════════════════════════
+    #  Index history (Nifty 500 etc.) — for VC Stage Analysis RS
+    # ══════════════════════════════════════════════════════════════════
+
+    _INDEX_URLS = (
+        "https://nsearchives.nseindia.com/content/indices/ind_close_all_{d}.csv",
+        "https://archives.nseindia.com/content/indices/ind_close_all_{d}.csv",
+    )
+    # Yahoo symbols for the fallback path
+    _YAHOO_INDEX = {'Nifty 500': '^CRSLDX', 'Nifty 50': '^NSEI'}
+
+    def _fetch_index_close_file(self, date):
+        """One day's ind_close_all CSV -> DataFrame[index, close] (empty on miss)."""
+        ds = date.strftime("%d%m%Y")
+        for tmpl in self._INDEX_URLS:
+            try:
+                r = self.session.get(tmpl.format(d=ds), headers=self.headers, timeout=15)
+                if r.status_code != 200 or not r.text.startswith('Index Name'):
+                    continue
+                f = pd.read_csv(io.StringIO(r.text))
+                f.columns = f.columns.str.strip()
+                if 'Index Date' in f.columns:     # same phantom-day guard as the bhav copy
+                    fd = pd.to_datetime(f['Index Date'].astype(str).str.strip(),
+                                        dayfirst=True, errors='coerce').dropna()
+                    if len(fd) and pd.Timestamp(date).normalize() not in set(fd.dt.normalize()):
+                        logger.info(f"Index file for {date:%d-%b-%Y} carries {fd.iloc[0]:%d-%b-%Y} "
+                                    f"(holiday copy) - skipped")
+                        return pd.DataFrame()
+                out = pd.DataFrame({
+                    'index': f['Index Name'].astype(str).str.strip(),
+                    'close': pd.to_numeric(f['Closing Index Value'], errors='coerce'),
+                })
+                out['date'] = pd.Timestamp(date).normalize()
+                return out.dropna(subset=['close'])
+            except Exception as e:
+                logger.debug(f"index file {ds} via {tmpl[:30]}: {e}")
+        return pd.DataFrame()
+
+    def fetch_index_history(self, index_name='Nifty 500', from_date=None, to_date=None,
+                            cache_file='data_cache/index_closes.csv', max_workers=4):
+        """Daily closes for an NSE index, from NSE's daily `ind_close_all` file.
+
+        ALL indices in each day's file are stored in `cache_file` (long format:
+        date,index,close), so later runs only download new days and sector
+        indices are available for free. First backfill is ~500 small files.
+
+        Falls back to Yahoo (^CRSLDX for Nifty 500) when NSE returns nothing.
+        Returns DataFrame[date, close] (empty on total failure).
+        """
+        import os
+        to_date = to_date or datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        from_date = from_date or (to_date - timedelta(days=730))
+
+        cached = pd.DataFrame(columns=['date', 'index', 'close'])
+        if os.path.exists(cache_file):
+            try:
+                cached = pd.read_csv(cache_file, parse_dates=['date'])
+            except Exception as e:
+                logger.warning(f"Index cache unreadable ({e}) — rebuilding")
+
+        have = set(pd.to_datetime(cached['date']).dt.normalize()) if len(cached) else set()
+        want = [d for d in self._get_trading_dates(from_date, to_date) if pd.Timestamp(d) not in have]
+        if want:
+            logger.info(f"Index history: fetching {len(want)} day(s) of ind_close_all")
+            frames = []
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                for f in ex.map(self._fetch_index_close_file, want):
+                    if f is not None and not f.empty:
+                        frames.append(f)
+            if frames:
+                cached = pd.concat(([cached] if len(cached) else []) + frames, ignore_index=True)
+                cached['date'] = pd.to_datetime(cached['date']).dt.normalize()
+                cached = cached.drop_duplicates(['date', 'index'], keep='last').sort_values(['date', 'index'])
+                try:
+                    os.makedirs(os.path.dirname(cache_file) or '.', exist_ok=True)
+                    tmp = cache_file + '.tmp'
+                    cached.to_csv(tmp, index=False)
+                    os.replace(tmp, cache_file)
+                except Exception as e:
+                    logger.warning(f"Could not write index cache: {e}")
+            logger.info(f"Index history: {len(frames)}/{len(want)} new day(s) retrieved")
+            got = {pd.Timestamp(f['date'].iloc[0]).normalize() for f in frames}
+            miss = [d for d in want if pd.Timestamp(d) not in got]
+            if miss:
+                logger.info("Index history: no file from NSE for " + ", ".join(
+                    f"{d:%d-%b-%Y}" for d in miss[:12]) + (" ..." if len(miss) > 12 else "")
+                    + " - an unlisted holiday or not published yet; these are asked for again next "
+                      "run (add real holidays to nse_holidays.json to stop that).")
+
+        out = pd.DataFrame()
+        if len(cached):
+            m = cached[cached['index'].str.lower() == index_name.lower()]
+            m = m[(m['date'] >= pd.Timestamp(from_date)) & (m['date'] <= pd.Timestamp(to_date))]
+            out = m[['date', 'close']].sort_values('date').reset_index(drop=True)
+
+        # Need ~65 weeks for 30W SMA + 30W RS + slope; fall back if short
+        if len(out) < 320:
+            y = self._fetch_index_yahoo(index_name, from_date, to_date)
+            if len(y) > len(out):
+                logger.info(f"{index_name}: using Yahoo fallback ({len(y)} days; NSE gave {len(out)})")
+                out = y
+        if out.empty:
+            logger.error(f"{index_name} history unavailable from NSE and Yahoo — "
+                         f"RS vs {index_name} will be N/A")
+        return out
+
+    def _fetch_index_yahoo(self, index_name, from_date, to_date):
+        sym = self._YAHOO_INDEX.get(index_name)
+        if not sym:
+            return pd.DataFrame()
+        try:
+            s = _make_session()
+            s.headers.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                            'AppleWebKit/537.36 Chrome/131.0 Safari/537.36'})
+            p1, p2 = int(pd.Timestamp(from_date).timestamp()), int(pd.Timestamp(to_date).timestamp()) + 86400
+            url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(sym)}"
+                   f"?period1={p1}&period2={p2}&interval=1d")
+            r = s.get(url, timeout=15)
+            if r.status_code != 200:
+                return pd.DataFrame()
+            res = r.json()['chart']['result'][0]
+            closes = res['indicators']['quote'][0]['close']
+            df = pd.DataFrame({
+                # Yahoo stamps Indian bars at 09:15 IST; convert before normalising
+                'date': pd.to_datetime(res['timestamp'], unit='s', utc=True)
+                          .tz_convert('Asia/Kolkata').tz_localize(None).normalize(),
+                'close': pd.to_numeric(closes, errors='coerce'),
+            }).dropna()
+            return df.drop_duplicates('date', keep='last').reset_index(drop=True)
+        except Exception as e:
+            logger.debug(f"Yahoo {sym}: {e}")
+            return pd.DataFrame()

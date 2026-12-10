@@ -17,7 +17,7 @@ AMRUTANJAN
 APLLTD
 ASTRAZEN
 AUROPHARMA
-BLISSGVS
+# BLISSGVS    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 ZYDUSLIFE
 CAPLIPOINT
 CIPLA
@@ -34,12 +34,12 @@ HESTERBIO
 HIKAL
 INDOCO
 IPCALAB
-JBCHEPHARM
+# JBCHEPHARM    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 JUBLPHARMA
 LAURUSLABS
 LUPIN
 LINCOLN
-MOREPENLAB
+# MOREPENLAB    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 MARKSANS
 NATCOPHARM
 ORCHPHARMA
@@ -532,7 +532,7 @@ DHAMPURSUG
 DWARKESH
 EIDPARRY
 MAGADSUGAR
-DCMSRIND
+# DCMSRIND    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 TRIVENI
 GLOBUSSPR
 GMBREW
@@ -560,7 +560,7 @@ GICRE
 NIVABUPA
 MFSL
 LICI
-ICICIPRULI
+# ICICIPRULI    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 ICICIGI
 STARHEALTH
 JIOFIN
@@ -773,7 +773,7 @@ BPCL
 CASTROLIND
 CHENNPETRO
 GAIL
-GUJGASLTD
+# GUJGASLTD    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 IGL
 IOC
 MGL
@@ -814,7 +814,7 @@ WONDERLA
 # ADORWELD    # no EQ data since 2025-04-09 (505d) - delisted/renamed
 ESABINDIA
 GRAPHITE
-HEG
+# HEG    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 COSMOFIRST
 EPL
 TCPLPACK
@@ -839,7 +839,7 @@ EVERESTIND
 INDIANHUME
 # ITDCEM    # no EQ data since 2025-09-16 (345d) - delisted/renamed
 MAHSEAMLES
-VISAKAIND
+# VISAKAIND    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 WELCORP
 INTERARCH
 ANDHRAPAP
@@ -988,7 +988,7 @@ SENCO
 VAIBHAVGBL
 SKYGOLD
 GOLDIAM
-DPABHUSHAN
+# DPABHUSHAN    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 PNGJL
 MOTISONS
 # MTARTECH    # no EQ data since 2026-06-24 (64d) - VERIFY - may be an EQ->BE series move
@@ -1039,7 +1039,7 @@ ISGEC
 THERMAX
 TRITURBINE
 KIRLPNU
-HMT
+# HMT    removed 2026-12-10: no current NSE data (delisted/renamed/suspended) — remove '#' to restore
 ROLEXRINGS
 ELGIEQUIP
 HARSHA
@@ -1070,3 +1070,16 @@ ACMESOLAR
 KPEL
 WAAREEENER
 PREMIERENE
+
+# added 2026-12-10: EV two-wheelers, IT distribution, castings/forgings, bearings
+ATHERENERG
+IVALUE
+KIRLFER
+MMFL
+ALICON
+NELCAST
+BLEL
+INVPRECQ
+PRADPME
+SGIL
+MENONBE

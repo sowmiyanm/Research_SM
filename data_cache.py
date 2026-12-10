@@ -8,7 +8,6 @@ import pandas as pd
 import numpy as np
 import os
 import logging
-from datetime import datetime
 import pickle
 import tempfile
 
@@ -129,8 +128,11 @@ class DataCache:
                     os.remove(tmp_path)
                 raise
             logger.info(f"Saved {len(df)} records to pickle cache for {ticker}")
+            ok = True
         except Exception as e:
-            logger.error(f"Error saving pickle cache for {ticker}: {e}")
+            logger.error(f"Error saving pickle cache for {ticker}: {e} - this run's new data for it "
+                         f"is NOT stored and will be downloaded again next run")
+            ok = False
 
         # Save Excel (readable backup)
         excel_path = self.get_ticker_excel_path(ticker)
@@ -194,6 +196,7 @@ class DataCache:
             logger.info(f"Saved {len(df)} records to Excel cache for {ticker}")
         except Exception as e:
             logger.warning(f"Error saving Excel cache for {ticker}: {e}")
+        return ok
 
     def get_latest_date(self, ticker):
         """
@@ -250,7 +253,8 @@ class DataCache:
             combined = pd.concat([cached_df, new_df], ignore_index=True)
 
             # Remove duplicates based on date, keeping the latest
-            combined = combined.sort_values('date').drop_duplicates(subset=['date'], keep='last')
+            # stable sort: for the same date the newly fetched row (appended last) must win
+            combined = combined.sort_values('date', kind='stable').drop_duplicates(subset=['date'], keep='last')
 
         combined = combined.sort_values('date').reset_index(drop=True)
 
@@ -291,22 +295,3 @@ class DataCache:
                         os.remove(os.path.join(self.excel_cache_dir, filename))
 
             logger.info("Cleared all cache files (pickle and Excel)")
-
-    def get_cache_info(self):
-        """Get information about cached tickers"""
-        info = []
-
-        for filename in os.listdir(self.cache_dir):
-            if filename.endswith('.pkl'):
-                ticker = filename.replace('.pkl', '')
-                df = self.load_ticker_data(ticker)
-
-                if not df.empty:
-                    info.append({
-                        'ticker': ticker,
-                        'records': len(df),
-                        'from_date': df['date'].min(),
-                        'to_date': df['date'].max()
-                    })
-
-        return pd.DataFrame(info)

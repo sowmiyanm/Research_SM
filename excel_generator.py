@@ -8,7 +8,6 @@ import numpy as np
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
-from openpyxl.formatting.rule import CellIsRule
 from datetime import datetime
 import logging
 
@@ -109,7 +108,8 @@ class ExcelReportGenerator:
     _TRIPLE_CONFIRM_COL = 58
     _DATE_COL_START = 59
 
-    def generate_report(self, ticker_data_dict, fno_tickers, output_filename=None, ticker_order=None):
+    def generate_report(self, ticker_data_dict, fno_tickers, output_filename=None, ticker_order=None,
+                        benchmark_df=None, holidays=None):
         if output_filename is None:
             output_filename = f"Delivery_Report_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
 
@@ -117,9 +117,140 @@ class ExcelReportGenerator:
 
         wb = Workbook()
 
-        # Sheet order: Shortlist first, then Report, Daily Bands, Sector Analysis
+        # Final tab order: Action Plan, Compounders, Signals, Holdings, Sector Trends,
+        # Sector 52W Highs, Results, Shortlist, Turnaround, Report, Daily Bands,
+        # Sector Analysis, PEAD, Guide (several are inserted by position later).
         ws_shortlist = wb.active
         ws_shortlist.title = "Shortlist"
+
+        # Fundamentals (Kite Screener export in fundamentals_drop/) — optional
+        try:
+            import fundamentals as _fm
+            self._fund, self._fund_meta = _fm.load(self.config)
+        except Exception as e:
+            logger.warning(f"Fundamentals unavailable: {e}")
+            self._fund, self._fund_meta = {}, {}
+
+        # Sector names: use the Kite export's sector (finer, e.g. "CDMO", "EMS",
+        # "Wires & Cables") for EVERY sheet, so Signals / Shortlist / Report /
+        # Sector Trends / Sector 52W Highs all agree. Tickers missing from the
+        # export keep their ticker_metadata.json sector. config: sector_source.
+        if self.config.get('sector_source', 'kite') == 'kite' and self._fund:
+            merge = {'Electric Equipment': 'Electrical Equipment'}
+            merge.update(self.config.get('sector_merge', {}) or {})
+            md = {t: dict(v) for t, v in self.ticker_metadata.items()}
+            n_k = 0
+            for t in ticker_data_dict:
+                ks = (self._fund.get(t) or {}).get('k_sector', '')
+                if ks:
+                    md.setdefault(t, {})['department'] = merge.get(ks, ks)
+                    n_k += 1
+            self.ticker_metadata = md
+            logger.info(f"Sectors: Kite sector used for {n_k}/{len(ticker_data_dict)} tickers")
+
+        # Latest quarterly results (quarterly_results.py cache; refreshed by main.py)
+        try:
+            import quarterly_results as _qr
+            self._qr = _qr.summarize(set(ticker_data_dict), self.config)
+            self._qr_line = _qr.one_line
+        except Exception as e:
+            logger.warning(f"Quarterly results unavailable: {e}")
+            self._qr, self._qr_line = {}, (lambda m: '')
+
+        from stage_analysis import _cfg as _sa_cfg, analyze_universe, apply_rs_to_frames
+        sa = _sa_cfg(self.config)
+        self._sa = sa
+        if sa['enabled']:
+            try:
+                results, regime = analyze_universe(ticker_data_dict, benchmark_df, self.config, holidays)
+            except Exception as e:
+                logger.error(f"VC Stage Analysis failed: {e}")
+                import traceback; traceback.print_exc()
+                results, regime = {}, None
+
+            # ONE definition of RS across every sheet: Pine RS vs the benchmark.
+            # If the engine failed, this blanks RS (fail closed) rather than
+            # silently falling back to the legacy Nifty-50 Mansfield number.
+            if sa['replace_legacy_rs']:
+                ticker_data_dict = apply_rs_to_frames(ticker_data_dict, results, self.config)
+
+            # The weekly VC stage on each frame's last row, so PEAD filters on the same
+            # stage as Signals (not the legacy daily one).
+            from stage_analysis import STAGE_NAMES
+            for t, r in results.items():
+                df = ticker_data_dict.get(t)
+                if df is not None and not df.empty:
+                    df.at[df.index[-1], 'vc_stage'] = (STAGE_NAMES.get(r['stage'], 'N/A')
+                                                       + (' (Pullback)' if r.get('stage_tag') == 'Pullback' else ''))
+
+            try:
+                self._build_stage_signal_sheets(wb, ticker_data_dict, results, regime)
+            except Exception as e:
+                logger.warning(f"Signals sheet skipped: {e}")
+                import traceback; traceback.print_exc()
+        else:
+            results, regime = {}, None
+
+        # Report's PE column: the Kite export wins (it is the file refreshed each results
+        # season; the MarketLens drop is an older fallback). PE <= 0 means loss-making or
+        # missing, never "cheap", so it is blanked rather than shown green.
+        for t, df in ticker_data_dict.items():
+            if df is None or df.empty:
+                continue
+            li = df.index[-1]
+            rec = (self._fund or {}).get(t) or {}
+            kpe = pd.to_numeric(rec.get('pe'), errors='coerce')
+            if pd.notna(kpe) and kpe > 0:
+                df.at[li, 'pe_ratio'] = float(kpe)
+            elif 'pe_ratio' in df.columns:
+                cur = pd.to_numeric(df.at[li, 'pe_ratio'], errors='coerce')
+                if pd.notna(cur) and cur <= 0:
+                    df.at[li, 'pe_ratio'] = np.nan
+
+        # Latest-quarter profit growth onto each frame's last row (read by the PEAD sheet)
+        if self._qr:
+            for t, df in ticker_data_dict.items():
+                m = self._qr.get(t)
+                if df is None or df.empty or not m:
+                    continue
+                li = df.index[-1]
+                if m.get('pat_yoy') is not None:
+                    df.at[li, 'profit_growth_yoy'] = m['pat_yoy']
+                if 'latest_quarter' in df.columns:
+                    df['latest_quarter'] = df['latest_quarter'].astype(object)
+                df.at[li, 'latest_quarter'] = m['label']
+
+        # Sector Trends + Sector 52W Highs (sector_trends.py), placed before Shortlist
+        try:
+            from sector_trends import build_sheets as _build_sector_trends
+            self._sector_tables = _build_sector_trends(
+                wb, ticker_data_dict, results, benchmark_df, self.ticker_metadata, self.config,
+                stale=self._stale_ticker_set(ticker_data_dict),
+                bench_name=sa['benchmark_name'], strict_rs=self._rs_strict(),
+                insert_at=wb.sheetnames.index('Shortlist'),
+                quality_fn=self._quality)
+        except Exception as e:
+            logger.warning(f"Sector Trends sheets skipped: {e}")
+            import traceback; traceback.print_exc()
+
+        if self._qr:
+            try:
+                self._build_results_sheet(wb, ticker_data_dict, results,
+                                          insert_at=wb.sheetnames.index('Shortlist'))
+            except Exception as e:
+                logger.warning(f"Results sheet skipped: {e}")
+                import traceback; traceback.print_exc()
+
+        # Compounders (consistent 15%+ growers) and the ★ VERY IMPORTANT BUY trigger.
+        # Inserted at the front; the Action Plan is inserted before it afterwards.
+        self._vib = []
+        if self._qr:
+            try:
+                import compounders
+                self._vib = compounders.build_sheet(self, wb, ticker_data_dict, results, insert_at=0)
+            except Exception as e:
+                logger.warning(f"Compounders sheet skipped: {e}")
+                import traceback; traceback.print_exc()
 
         ws_turn = wb.create_sheet("Turnaround")
         ws_report = wb.create_sheet("Report")
@@ -127,15 +258,454 @@ class ExcelReportGenerator:
         ws_sector = wb.create_sheet("Sector Analysis")
 
         # Build sheets
-        self._build_report_sheet(ws_report, ticker_data_dict, fno_tickers, ticker_order)
-        self._build_daily_bands_sheet(ws_bands, ticker_data_dict)
-        self._build_sector_analysis_sheet(ws_sector, ticker_data_dict)
-        self._build_shortlist_sheet(ws_shortlist, ticker_data_dict, fno_tickers)
-        self._build_turnaround_sheet(ws_turn, ticker_data_dict, fno_tickers)
+        for _name, _fn in (
+                ("Report", lambda: self._build_report_sheet(ws_report, ticker_data_dict, fno_tickers, ticker_order)),
+                ("Daily Bands", lambda: self._build_daily_bands_sheet(ws_bands, ticker_data_dict)),
+                ("Sector Analysis", lambda: self._build_sector_analysis_sheet(ws_sector, ticker_data_dict)),
+                ("Shortlist", lambda: self._build_shortlist_sheet(ws_shortlist, ticker_data_dict, fno_tickers)),
+                ("Turnaround", lambda: self._build_turnaround_sheet(ws_turn, ticker_data_dict, fno_tickers))):
+            try:
+                _fn()
+            except Exception as e:      # one broken sheet must not lose the whole report
+                logger.warning(f"{_name} sheet skipped: {e}")
+                import traceback; traceback.print_exc()
 
-        wb.save(output_filename)
+        # Action Plan (first sheet: what to do now) and Guide (last sheet: how to read
+        # everything). Built last because they summarise the other sheets.
+        try:
+            import action_plan
+            action_plan.build_action_plan(self, wb, ticker_data_dict, results or {}, regime)
+        except Exception as e:
+            logger.warning(f"Action Plan sheet skipped: {e}")
+            import traceback; traceback.print_exc()
+
+        # PEAD — optional, self-contained module. Delete this block (and pead.py)
+        # to detach it; a failure here must never lose the rest of the report.
+        try:
+            from pead import add_pead_sheet
+            add_pead_sheet(wb, ticker_data_dict, self.config, self.ticker_metadata)
+        except Exception as e:
+            logger.warning(f"PEAD sheet skipped: {e}")
+
+        try:
+            import action_plan
+            action_plan.build_guide(self, wb)
+        except Exception as e:
+            logger.warning(f"Guide sheet skipped: {e}")
+
+        # Atomic write: an interrupted save must not leave a truncated report
+        # in place of yesterday's good one.
+        import os, tempfile
+        out_dir = os.path.dirname(os.path.abspath(output_filename))
+        fd, tmp = tempfile.mkstemp(dir=out_dir, prefix='.~report_', suffix='.xlsx')
+        os.close(fd)
+        try:
+            wb.save(tmp)
+            try:
+                os.replace(tmp, output_filename)
+            except PermissionError:
+                # Windows: the previous copy is open in Excel. Save alongside instead of failing.
+                alt = output_filename.replace('.xlsx', f"_{datetime.now():%H%M}.xlsx")
+                os.replace(tmp, alt)
+                logger.warning(f"{output_filename} is open in another program; saved as {alt} instead. "
+                               f"Close Excel before the next run.")
+                output_filename = alt
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         logger.info(f"Report saved: {output_filename}")
         return output_filename
+
+    # ═══════════════════════════════════════════════════════════════
+    #  SIGNALS sheet — VC Stage Analysis (30W SMA + RS vs Nifty 500)
+    # ═══════════════════════════════════════════════════════════════
+
+    _ACTION_ORDER = ['SELL', 'TIGHTEN', 'WARN', 'BUY', 'ADD', 'BUY?', 'ADD?', 'BUY-EXT',
+                     'WATCH', 'NO-BUY', 'HOLD', 'HOLD-WATCH', 'HOLD-WEAK', 'EXIT-ZONE', 'BASE',
+                     'AVOID', 'STALE', '-']
+    _ACTION_FILL = {
+        'BUY': ('00B050', 'FFFFFF'), 'ADD': ('00B050', 'FFFFFF'),
+        'BUY?': ('C6E0B4', None), 'ADD?': ('C6E0B4', None), 'BUY-EXT': ('C6E0B4', None),
+        'WATCH': ('FFF2CC', None), 'HOLD': ('E2EFDA', None), 'HOLD-WATCH': ('E2EFDA', None),
+        'SELL': ('FF6B6B', 'FFFFFF'), 'TIGHTEN': ('FF9800', 'FFFFFF'), 'WARN': ('FFD93D', None),
+        'EXIT-ZONE': ('FCE4EC', None), 'AVOID': ('D9D9D9', None), 'STALE': ('D9D9D9', None),
+        'NO-BUY': ('F8CBAD', None),
+    }
+
+    def _rs_label(self):
+        """Benchmark name for RS headers: the Pine benchmark when its RS has
+        replaced the legacy column, else the legacy NIFTYBEES proxy."""
+        sa = getattr(self, '_sa', None)
+        if sa and sa.get('enabled') and sa.get('replace_legacy_rs'):
+            return sa['benchmark_name']
+        return 'NIFTY 50'
+
+    def _quality(self, ticker):
+        """(label, one-line summary, record) from the Kite fundamentals export."""
+        fund = getattr(self, '_fund', None) or {}
+        rec = fund.get(ticker)
+        if not fund:
+            return '', '', None
+        import fundamentals as _fm
+        label, _, _, flags = _fm.quality(rec, self.config)
+        line = _fm.fmt_line(rec)
+        if flags and label != 'N/A':
+            line = (line + f"  [{flags}]").strip()
+        return label, line, rec
+
+    _QUAL_FILL = {'STRONG': ('00B050', 'FFFFFF'), 'OK': ('E2EFDA', None),
+                  'WEAK': ('FF6B6B', 'FFFFFF'), 'N/A': ('EDEDED', None)}
+
+    def _fill_quality(self, cell, label):
+        spec = self._QUAL_FILL.get(label)
+        if spec:
+            cell.fill = PatternFill(start_color=spec[0], end_color=spec[0], fill_type='solid')
+            cell.font = Font(bold=True, color=spec[1]) if spec[1] else _FONT_BOLD
+
+    def _rs_strict(self):
+        sa = getattr(self, '_sa', None)
+        return bool(sa and sa.get('enabled') and sa.get('require_rs_positive'))
+
+    def _fill_action(self, cell, action):
+        key = action.split(' ')[0] if action else ''
+        spec = self._ACTION_FILL.get(key)
+        if spec:
+            cell.fill = PatternFill(start_color=spec[0], end_color=spec[0], fill_type='solid')
+            cell.font = Font(bold=True, color=spec[1]) if spec[1] else _FONT_BOLD
+
+    def _build_stage_signal_sheets(self, wb, ticker_data_dict, results, regime):
+        from stage_analysis import load_holdings, STAGE_NAMES, _cfg
+        cfg = _cfg(self.config)
+        stale = self._stale_ticker_set(ticker_data_dict)
+        bname = cfg['benchmark_name']
+
+        ws = wb.create_sheet("Signals", 0)
+
+        # ── Market regime banner ──
+        if regime:
+            mkt_stage = regime['stage']
+            banner = (f"MARKET — {bname}: {STAGE_NAMES[mkt_stage]}"
+                      f"{' (' + regime['stage_tag'] + ')' if regime['stage_tag'] else ''}, "
+                      f"{regime['price_vs_sma_pct']:+.1f}% vs 30W SMA, SMA slope "
+                      f"{regime['sma_slope_pct']:+.1f}%/{cfg['slope_weeks']}w "
+                      f"(week ending {regime['week_end']:%d-%b-%Y})")
+            mkt_weak = mkt_stage in (3, 4)
+            if mkt_stage == 4:
+                banner += "  —  ⚠ BEAR MARKET: Weinstein says avoid new longs / cut size"
+            elif mkt_stage == 3:
+                banner += "  —  ⚠ Market topping: be selective, tighten stops"
+            bl, dl = regime.get('bench_last'), regime.get('data_last')
+            if bl is not None and dl is not None and bl < dl:
+                mkt_weak = True        # red banner
+                banner += (f"  —  ⚠ {bname} data ends {bl:%d-%b} but prices run to {dl:%d-%b}: "
+                           f"RS uses the older index close, re-run later")
+        else:
+            mkt_weak = False
+            banner = (f"⚠ {bname} history UNAVAILABLE — RS vs {bname} and market regime "
+                      f"are N/A this run (stage/SMA signals still valid)")
+        ws.cell(row=1, column=1, value=banner).font = (
+            _FONT_RED_BOLD_SIZE14 if (mkt_weak or not regime) else _FONT_BOLD_SIZE14)
+
+        forming = any(r['forming_week'] for r in results.values())
+        note = ("Signals use COMPLETED weekly closes only (Weinstein). "
+                + ("The current week is still forming — see 'If wk closed today' for the provisional read; "
+                   "it is NOT a trigger until Friday's close. " if forming else "")
+                + f"RS = Pine formula (close/close[{cfg['rs_length']}]) / ({bname}/{bname}[{cfg['rs_length']}]) − 1 on "
+                + ("weekly" if str(cfg['rs_timeframe']).upper().startswith('W') else "daily")
+                + f" bars; RS Trend = RS vs its {cfg['rs_ma_length']}-period SMA. "
+                + ("RULE: only stocks outperforming the benchmark (RS > 0) can be BUY/ADD; "
+                   "a Stage 2 breakout with RS ≤ 0 shows as NO-BUY. "
+                   if cfg.get('require_rs_positive', True) else "")
+                + "BUY = Stage 1/3/4 → Stage 2 on a weekly close with RS>0 and ≤"
+                + f"{cfg['max_entry_ext_pct']:.0f}% above the SMA. SELL = weekly close below the 30W SMA "
+                  "out of Stage 2, or entry into Stage 4.")
+        ws.cell(row=2, column=1, value=note).font = _FONT_ITALIC_SIZE11
+
+        headers = ['STOCK', 'MCAP', 'Sector', 'Action', 'Reason', 'If wk closed today',
+                   'Last Trigger', 'Trigger Wk', 'Stage', 'Wks in Stg', 'Close', '30W SMA',
+                   'vs SMA %', 'SMA Slope %', f'RS {bname} %', 'RS SMA', 'RS Trend',
+                   'RS 30D %', 'Vol x (wk)', 'Trail Stop', 'Base Stop', 'Pivot', 'ADV cr',
+                   'Legacy Stage', 'Quality', 'Fundamentals', 'Profit Gr %', 'Rev Gr %',
+                   'ROE %', 'D/E', 'P/E', 'Latest Result', 'Result Verdict']
+        hdr = 4
+        for i, h in enumerate(headers, 1):
+            c = ws.cell(row=hdr, column=i, value=h)
+            c.font = _FONT_BOLD; c.fill = _FILL_GREY
+            c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+        min_adv = cfg['min_adv_crore']
+        fcfg = self.config.get('fundamentals', {}) or {}
+        rows = []
+        for t, r in results.items():
+            if pd.notna(r['adv_cr']) and r['adv_cr'] < min_adv:
+                continue
+            r = dict(r); r['ticker'] = t
+            if t in stale:
+                r['action'], r['reason'] = 'STALE', f"Last data {r['as_of']:%d-%b} — not tradeable on frozen data"
+            elif mkt_weak and r['action'] in ('BUY', 'ADD'):
+                r['reason'] += f' | MARKET {STAGE_NAMES[regime["stage"]].upper()}'
+            df = ticker_data_dict.get(t)
+            r['legacy_stage'] = df['stage'].iloc[-1] if df is not None and 'stage' in df.columns else ''
+            r['q'], r['q_line'], r['q_rec'] = self._quality(t)
+            if t in stale:
+                r['provisional'] = ''
+            elif r['q'] == 'WEAK' and fcfg.get('block_weak') and r.get('provisional') in ('BUY', 'ADD'):
+                r['provisional'] = 'NO-BUY'
+            if r['action'] in ('BUY', 'ADD', 'BUY-EXT') and r['q']:
+                if r['q'] == 'WEAK' and fcfg.get('block_weak'):
+                    r['action'] = 'NO-BUY'
+                    r['reason'] = f"Weak fundamentals ({r['q_line']}) — blocked by fundamentals.block_weak"
+                else:
+                    r['reason'] += f" | Quality: {r['q']}"
+            rows.append(r)
+
+        order = {a: i for i, a in enumerate(self._ACTION_ORDER)}
+        rows.sort(key=lambda r: (order.get(r['action'], 99),
+                                 -(r['rs'] if pd.notna(r['rs']) else -9)))
+        rows = rows[:cfg['top_n']] if cfg['top_n'] else rows
+
+        def put(r_i, c_i, v, fmt=None):
+            cell = ws.cell(row=r_i, column=c_i,
+                           value=(None if (v is None or (isinstance(v, float) and not np.isfinite(v))) else v))
+            if fmt and cell.value is not None:
+                cell.number_format = fmt
+            cell.alignment = Alignment(horizontal='center', vertical='center')
+            return cell
+
+        pct = lambda x: (x / 100.0) if pd.notna(x) else None
+        frac = lambda x: x if pd.notna(x) else None
+        for i, r in enumerate(rows):
+            ri = hdr + 1 + i
+            meta = self.ticker_metadata.get(r['ticker'], {})
+            put(ri, 1, r['ticker']).font = _FONT_BOLD
+            put(ri, 2, meta.get('mcap', ''))
+            put(ri, 3, meta.get('department', ''))
+            self._fill_action(put(ri, 4, r['action']), r['action'])
+            ws.cell(row=ri, column=5, value=r['reason'])
+            pc = put(ri, 6, r['provisional'] or None)
+            if r['provisional'] in ('BUY', 'ADD', 'SELL', 'TIGHTEN', 'WARN'):
+                self._fill_action(pc, r['provisional'])
+            lt = put(ri, 7, r['last_signal'] or None)
+            self._fill_action(lt, r['last_signal'])
+            put(ri, 8, r['last_signal_week'].strftime('%d-%b-%y') if r['last_signal_week'] is not None else None)
+            stg = STAGE_NAMES.get(r['stage'], 'N/A') + (f" ({r['stage_tag']})" if r['stage_tag'] else '')
+            sc = put(ri, 9, stg)
+            if r['stage'] == 2:
+                sc.fill = _FILL_GREEN_LIGHT
+            elif r['stage'] in (3, 4):
+                sc.fill = _FILL_PINK_LIGHT
+            put(ri, 10, r['weeks_in_stage'], _NUMBER_FMT_INT)
+            put(ri, 11, r['close'], _NUMBER_FMT_2DP)
+            put(ri, 12, r['sma30w'], _NUMBER_FMT_2DP)
+            put(ri, 13, pct(r['price_vs_sma_pct']), _NUMBER_FMT_PCT)
+            put(ri, 14, pct(r['sma_slope_pct']), _NUMBER_FMT_PCT)
+            rc = put(ri, 15, frac(r['rs']), _NUMBER_FMT_PCT2)
+            if pd.notna(r['rs']):   # Pine dashboard colouring: green >= 0, red < 0
+                rc.fill = _FILL_GREEN_MED if r['rs'] >= 0 else _FILL_PINK_LIGHT
+            put(ri, 16, frac(r['rs_ma']), _NUMBER_FMT_PCT2)
+            trend = ('Rising' if r['rs'] > r['rs_ma'] else 'Falling') \
+                if pd.notna(r['rs']) and pd.notna(r['rs_ma']) else 'N/A'
+            put(ri, 17, trend)
+            put(ri, 18, frac(r['rs_d']), _NUMBER_FMT_PCT2)
+            put(ri, 19, r['vol_x'], _NUMBER_FMT_1DP)
+            put(ri, 20, r['trail_stop'], _NUMBER_FMT_2DP)
+            put(ri, 21, float(r['base_stop']) if pd.notna(r['base_stop']) else None, _NUMBER_FMT_2DP)
+            put(ri, 22, float(r['pivot']) if pd.notna(r['pivot']) else None, _NUMBER_FMT_2DP)
+            put(ri, 23, r['adv_cr'], _NUMBER_FMT_1DP)
+            put(ri, 24, r['legacy_stage'])
+            if r['q']:
+                self._fill_quality(put(ri, 25, r['q']), r['q'])
+                ws.cell(row=ri, column=26, value=r['q_line'] or None)
+                fr = r['q_rec'] or {}
+                for col, k, fmt in ((27, 'prof_g', '+0;-0;0'), (28, 'rev_g', '+0;-0;0'),
+                                    (29, 'roe', '0.0'), (30, 'de', '0.00'), (31, 'pe', '0.0')):
+                    v = fr.get(k, np.nan)
+                    put(ri, col, float(v) if pd.notna(v) else None, fmt)
+            qm = (getattr(self, '_qr', None) or {}).get(r['ticker'])
+            if qm:
+                ws.cell(row=ri, column=32, value=self._qr_line(qm))
+                self._fill_quality(put(ri, 33, qm['verdict']),
+                                   {'MIXED': 'OK'}.get(qm['verdict'], qm['verdict']))
+
+        last = hdr + len(rows)
+        ncol = len(headers)
+        ws.auto_filter.ref = f"A{hdr}:{get_column_letter(ncol)}{max(last, hdr)}"
+        ws.freeze_panes = f"B{hdr + 1}"
+        widths = [13, 9, 16, 11, 46, 12, 10, 10, 18, 7, 10, 10, 8, 8, 10, 9, 9, 9, 7, 10, 10, 10, 7, 16,
+                  9, 40, 8, 8, 7, 6, 7, 46, 9]
+        for i, wdt in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = wdt
+
+        counts = {}
+        for r in rows:
+            counts[r['action']] = counts.get(r['action'], 0) + 1
+        summary = '  |  '.join(f"{a}: {counts[a]}" for a in self._ACTION_ORDER if a in counts)
+        fm = getattr(self, '_fund_meta', {}) or {}
+        if fm.get('file'):
+            fund_txt = (f"   |   Fundamentals: Kite export {fm['file']} ({fm['as_of']:%d-%b-%Y})"
+                        + ("  ⚠ STALE — refresh it" if fm.get('stale') else ""))
+        else:
+            fund_txt = "   |   Fundamentals: none (drop a Kite Screener CSV in fundamentals_drop/)"
+        ws.cell(row=3, column=1, value=f"{len(rows)} stocks (ADV ≥ {min_adv} cr)  —  {summary}{fund_txt}").font = _FONT_BOLD
+
+        # ── Holdings sheet (optional holdings.csv) ──
+        holdings = load_holdings(self.config.get('holdings_file', 'holdings.csv'))
+        if holdings:
+            self._build_holdings_sheet(wb, holdings, results, ticker_data_dict, regime, stale)
+
+    def _build_results_sheet(self, wb, ticker_data_dict, results, insert_at=None):
+        """One row per company: its latest quarterly result vs last year and last quarter."""
+        qr = self._qr
+        ws = wb.create_sheet("Results", insert_at)
+        rows = sorted(qr.items(), key=lambda kv: kv[1]['result_dt'], reverse=True)
+        n7 = sum(1 for _, m in rows if m['days_since'] <= 7)
+        lab = {}
+        for _, m in rows:
+            lab[m['label']] = lab.get(m['label'], 0) + 1
+        top_lab = ', '.join(f"{k}: {v}" for k, v in sorted(lab.items(), key=lambda kv: -kv[1])[:3])
+        ws.cell(row=1, column=1, value=(
+            f"QUARTERLY RESULTS — {len(rows)} companies (NSE Integrated Filing)  |  "
+            f"{n7} reported in the last 7 days  |  latest quarter: {top_lab}")).font = _FONT_BOLD_SIZE14
+        ws.cell(row=2, column=1, value=(
+            "Newest results first. ₹ crore. YoY = vs the same quarter last year; QoQ = vs the previous quarter. "
+            "Verdict: STRONG = revenue ≥10% and profit ≥20% YoY (or back to profit); WEAK = loss, or profit "
+            "falling without revenue growth; MIXED = in between. ↑ in Accel = profit growth faster than the "
+            "previous quarter's. OPM = operating margin ≈ (PBT + interest + depreciation − other income) ÷ revenue. "
+            "Since Result = price move from the close before the result to today. Growth from a loss base is "
+            "left blank.")).font = _FONT_ITALIC_SIZE11
+        headers = ['STOCK', 'Sector', 'Result Date', 'Days Ago', 'Quarter', 'Basis', 'Verdict',
+                   'Revenue ₹cr', 'Rev YoY %', 'Rev QoQ %', 'PAT ₹cr', 'PAT YoY %', 'PAT QoQ %',
+                   'Prev Qtr PAT YoY %', 'Accel', 'EPS', 'EPS YoY %', 'OPM %', 'OPM Δ YoY (pp)',
+                   'Since Result %', 'VC Action', f'RS {self._rs_label()} %', 'Quality']
+        hdr = 4
+        for i, h in enumerate(headers, 1):
+            c = ws.cell(row=hdr, column=i, value=h)
+            c.font = _FONT_BOLD; c.fill = _FILL_GREY
+            c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        pctf = '+0.0%;-0.0%'
+        for i, (t, m) in enumerate(rows):
+            ri = hdr + 1 + i
+            df = ticker_data_dict.get(t)
+            since = None
+            if df is not None and not df.empty:
+                d = pd.to_datetime(df['date'])
+                day = pd.Timestamp(m['result_dt'].date())
+                if m['result_dt'].hour + m['result_dt'].minute / 60 >= 15.5:
+                    day += pd.Timedelta(days=1)
+                before = df[d < day]
+                if day > d.max():
+                    before = before.iloc[0:0]      # result after our latest price: no reaction yet
+                if len(before) and before['close'].iloc[-1] > 0:
+                    since = df['close'].iloc[-1] / before['close'].iloc[-1] - 1
+            vc = (results or {}).get(t, {})
+            q = self._quality(t)[0] if hasattr(self, '_quality') else ''
+            vals = [
+                (t, None), (self.ticker_metadata.get(t, {}).get('department', ''), None),
+                (m['result_dt'].strftime('%d-%b-%Y'), None), (m['days_since'], '0'),
+                (m['label'], None), (m['basis'][:4] + '.', None), (m['verdict'], None),
+                (m['revenue'], '#,##0'), (m['rev_yoy'] / 100 if m['rev_yoy'] is not None else None, pctf),
+                (m['rev_qoq'] / 100 if m['rev_qoq'] is not None else None, pctf),
+                (m['pat'], '#,##0.0'), (m['pat_yoy'] / 100 if m['pat_yoy'] is not None else None, pctf),
+                (m['pat_qoq'] / 100 if m['pat_qoq'] is not None else None, pctf),
+                (m['prev_pat_yoy'] / 100 if m['prev_pat_yoy'] is not None else None, pctf),
+                ('↑' if m['accel'] else None, None), (m['eps'], '0.00'),
+                (m['eps_yoy'] / 100 if m['eps_yoy'] is not None else None, pctf),
+                (m['opm'] / 100 if m['opm'] is not None else None, '0.0%'),
+                (m['opm_chg'], '+0.0;-0.0'), (since, pctf),
+                (vc.get('action') or None, None),
+                (vc.get('rs') if vc.get('rs') is not None and pd.notna(vc.get('rs')) else None, '+0.0%;-0.0%'),
+                (q or None, None),
+            ]
+            for j, (v, fmt) in enumerate(vals, 1):
+                if isinstance(v, float) and not np.isfinite(v):
+                    v = None
+                c = ws.cell(row=ri, column=j, value=v)
+                if fmt and v is not None:
+                    c.number_format = fmt
+                c.alignment = Alignment(horizontal='center', vertical='center')
+            ws.cell(row=ri, column=1).font = _FONT_BOLD
+            self._fill_quality(ws.cell(row=ri, column=7), {'MIXED': 'OK'}.get(m['verdict'], m['verdict']))
+            for col, key in ((9, 'rev_yoy'), (12, 'pat_yoy'), (17, 'eps_yoy')):
+                v = m[key]
+                if v is not None:
+                    ws.cell(row=ri, column=col).fill = _FILL_GREEN_LIGHT if v >= 0 else _FILL_PINK_LIGHT
+                    if v > 1000:        # true value kept, but flag it: growth from a tiny base
+                        ws.cell(row=ri, column=col).font = Font(italic=True, color='808080')
+            if m['days_since'] <= 7:
+                ws.cell(row=ri, column=3).fill = self.colors['gold']
+            if since is not None:
+                ws.cell(row=ri, column=20).fill = _FILL_GREEN_LIGHT if since >= 0 else _FILL_PINK_LIGHT
+            if vc.get('action'):
+                self._fill_action(ws.cell(row=ri, column=21), vc['action'])
+            if q:
+                self._fill_quality(ws.cell(row=ri, column=23), q)
+        last = hdr + len(rows)
+        ws.auto_filter.ref = f"A{hdr}:{get_column_letter(len(headers))}{max(last, hdr)}"
+        ws.freeze_panes = f"B{hdr + 1}"
+        for i, w in enumerate([13, 22, 11, 6, 9, 7, 9, 10, 8, 8, 9, 8, 8, 9, 6, 7, 8, 7, 8, 9, 11, 9, 9], 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
+    def _build_holdings_sheet(self, wb, holdings, results, ticker_data_dict, regime, stale):
+        from stage_analysis import STAGE_NAMES
+        ws = wb.create_sheet("Holdings", 1)
+        ws.cell(row=1, column=1, value=f"My Holdings — {len(holdings)} positions "
+                                       f"(from holdings.csv)").font = _FONT_BOLD_SIZE14
+        headers = ['STOCK', 'Action', 'Reason', 'If wk closed today', 'Stage', 'Buy Price',
+                   'Close', 'P&L %', 'Trail Stop (30W SMA)', 'To Stop %', f'RS {self._rs_label()} %', 'Stop Hit (week close)?',
+                   'Quality', 'Fundamentals', 'Latest Result']
+        for i, h in enumerate(headers, 1):
+            c = ws.cell(row=2, column=i, value=h)
+            c.font = _FONT_BOLD; c.fill = _FILL_GREY
+            c.alignment = Alignment(horizontal='center', wrap_text=True)
+        ri = 3
+        for t, h in sorted(holdings.items()):
+            r = results.get(t)
+            ws.cell(row=ri, column=1, value=t).font = _FONT_BOLD
+            if not r:
+                ws.cell(row=ri, column=2, value='NO DATA')
+                ri += 1
+                continue
+            from action_plan import position_action, _cfg as _ap_cfg
+            action, stop_hit = position_action(r, h, _ap_cfg(self.config)["missed_sell_weeks"],
+                                               stale=t in stale)
+            missed_sell = (action == 'SELL' and r['action'] != 'SELL' and not stop_hit
+                           and r.get('last_signal') == 'SELL')
+            self._fill_action(ws.cell(row=ri, column=2, value=action), action)
+            ws.cell(row=ri, column=3, value=(
+                f"Last data {r['as_of']:%d-%b-%Y} — price stopped updating; no signal on frozen data"
+                if action == 'STALE' else
+                (f"SELL fired week of {pd.Timestamp(r['last_signal_week']):%d-%b} (missed?). " if missed_sell else '')
+                + r['reason'] + (' | last week closed below the trailing stop' if stop_hit else '')
+                + (f" | ⚠ today's price is below the stop: SELL if Friday closes below {r['trail_stop']:,.2f}"
+                   if (not stop_hit and r['close'] < r['trail_stop']) else '')))
+            ws.cell(row=ri, column=4, value=r['provisional'] or None)
+            ws.cell(row=ri, column=5, value=STAGE_NAMES.get(r['stage'], 'N/A'))
+            bp = pd.to_numeric(h.get('buy_price'), errors='coerce')
+            ws.cell(row=ri, column=6, value=float(bp) if pd.notna(bp) else None).number_format = _NUMBER_FMT_2DP
+            ws.cell(row=ri, column=7, value=r['close']).number_format = _NUMBER_FMT_2DP
+            if pd.notna(bp) and bp > 0:
+                c = ws.cell(row=ri, column=8, value=r['close'] / bp - 1)
+                c.number_format = _NUMBER_FMT_PCT
+                c.fill = _FILL_GREEN_LIGHT if r['close'] >= bp else _FILL_PINK_LIGHT
+            ws.cell(row=ri, column=9, value=r['trail_stop']).number_format = _NUMBER_FMT_2DP
+            ws.cell(row=ri, column=10, value=r['close'] / r['trail_stop'] - 1).number_format = _NUMBER_FMT_PCT
+            if pd.notna(r['rs']):
+                ws.cell(row=ri, column=11, value=r['rs']).number_format = _NUMBER_FMT_PCT2
+            ws.cell(row=ri, column=12, value='YES' if stop_hit else 'no')
+            q, q_line, _ = self._quality(t)
+            if q:
+                qc = ws.cell(row=ri, column=13, value=q)
+                self._fill_quality(qc, q)
+                ws.cell(row=ri, column=14, value=q_line or None)
+            qm = (getattr(self, '_qr', None) or {}).get(t)
+            if qm:
+                rc = ws.cell(row=ri, column=15, value=self._qr_line(qm))
+                if qm['verdict'] == 'WEAK':
+                    rc.font = Font(bold=True, color='C00000')
+            ri += 1
+        for i, wdt in enumerate([13, 10, 50, 12, 10, 10, 10, 8, 12, 9, 9, 9, 9, 44, 50], 1):
+            ws.column_dimensions[get_column_letter(i)].width = wdt
+        ws.freeze_panes = 'B3'
 
     def _get_trading_dates(self, ticker_data_dict):
         all_dates = set()
@@ -180,7 +750,7 @@ class ExcelReportGenerator:
         ws.cell(row=header_row, column=12, value="52W High %")
         ws.cell(row=header_row, column=13, value="52W Low %")
         ws.cell(row=header_row, column=14, value="Near 52WH")
-        ws.cell(row=header_row, column=15, value="RS vs NIFTY")
+        ws.cell(row=header_row, column=15, value=f"RS vs {self._rs_label()}")
         ws.cell(row=header_row, column=16, value="RS Trend")
         ws.cell(row=header_row, column=17, value="RSI (14)")
         ws.cell(row=header_row, column=18, value="RSI Signal")
@@ -269,7 +839,10 @@ class ExcelReportGenerator:
         ws.auto_filter.ref = f"A{header_row}:{get_column_letter(last_col)}{last_data_row}"
         ws.freeze_panes = ws.cell(row=header_row + 1, column=2)
 
-        self._adjust_column_widths(ws, last_col)
+        # Widths are keyed by the PRE-deletion layout; remap them, because
+        # openpyxl's delete_cols does not shift column_dimensions (previously the
+        # 28-wide "Why" width landed 3 columns right of the Why column).
+        self._adjust_column_widths(ws, last_col + 3, deleted=(20, 22, 23))
 
     def _add_ticker_row(self, ws, row, ticker, df, trading_dates,
                         date_col_start, summary_col, as_of_col, why_col,
@@ -322,7 +895,7 @@ class ExcelReportGenerator:
                 c.value = None
 
         # ── Col 1: STOCK ──
-        stock_cell = ws.cell(row=row, column=1, value=ticker)
+        ws.cell(row=row, column=1, value=ticker)
 
         # ── Col 2-4: MCAP, SEGMENT, STAGE ──
         ws.cell(row=row, column=2, value=metadata.get('mcap', ''))
@@ -382,7 +955,6 @@ class ExcelReportGenerator:
 
         low_52w_pct = _get('52w_low_pct', None)
         _pct(13, low_52w_pct)
-        low_52w_cell = ws.cell(row=row, column=13)
 
         near_52w = _get('near_52w_high')
         near_52w_cell = ws.cell(row=row, column=14, value=near_52w)
@@ -429,7 +1001,6 @@ class ExcelReportGenerator:
 
         sector_pe = _get('sector_pe', None)
         _num_cell(20, sector_pe, _NUMBER_FMT_1DP)
-        sector_pe_cell = ws.cell(row=row, column=20)
 
         price_vs_200dma = _get('price_vs_200dma', None)
         _pct(21, price_vs_200dma)
@@ -445,7 +1016,7 @@ class ExcelReportGenerator:
         profit_cell = ws.cell(row=row, column=23)
 
         # PE colour
-        if pd.notna(pe_ratio) and pd.notna(sector_pe) and sector_pe > 0:
+        if pd.notna(pe_ratio) and pe_ratio > 0 and pd.notna(sector_pe) and sector_pe > 0:
             if pe_ratio < sector_pe * 0.8:
                 pe_cell.fill = _FILL_GREEN_LIGHT
             elif pe_ratio > sector_pe * 1.5:
@@ -684,12 +1255,16 @@ class ExcelReportGenerator:
         ws.cell(row=row, column=why_col, value=why_str)
 
         # ── Corp Action ──
-        # We don't have a dedicated column in the new layout (kept it minimal),
-        # so if corp_action_suspected is 'Yes' anywhere in the data, append
-        # '⚠CA' to the Why column.
-        if 'corp_action_suspected' in df.columns and (df['corp_action_suspected'] == 'Yes').any():
+        # Same labels as the Shortlist: 'CA-adj' = split/bonus found and prices
+        # back-adjusted (safe); '⚠CA-unfixed' = a big gap that is NOT adjusted yet.
+        tag = None
+        if 'corp_action_unresolved' in df.columns and (df['corp_action_unresolved'] == 'Yes').any():
+            tag = '⚠CA-unfixed'
+        elif 'corp_action_suspected' in df.columns and (df['corp_action_suspected'] == 'Yes').any():
+            tag = 'CA-adj'
+        if tag:
             existing = ws.cell(row=row, column=why_col).value
-            ws.cell(row=row, column=why_col, value=(str(existing) + ' ⚠CA').strip())
+            ws.cell(row=row, column=why_col, value=((str(existing) if existing else '') + ' ' + tag).strip())
 
         # ── Triple Confirm (price > 30WMA + high volume + high delivery, today) ──
         triple_confirm = _get('triple_confirm', 'No')
@@ -786,20 +1361,29 @@ class ExcelReportGenerator:
             cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
             cell.fill = _FILL_GREY
 
-    def _adjust_column_widths(self, ws, total_cols):
+    def _adjust_column_widths(self, ws, total_cols, deleted=()):
+        """`total_cols` and all keys are in the pre-deletion layout; `deleted`
+        lists original column numbers that were removed with delete_cols."""
+        deleted = sorted(deleted)
+
+        def new_idx(c):
+            if c in deleted:
+                return None
+            return c - sum(1 for d in deleted if d < c)
+
         widths = {1: 16, 2: 10, 3: 18, 4: 10, 5: 8, 6: 8, 7: 10, 8: 10,
                   9: 7, 10: 8, 11: 8, 12: 10, 13: 10, 14: 8, 15: 10,
                   16: 10, 17: 8, 18: 10, 19: 8, 20: 8, 21: 10, 22: 10,
                   23: 12, 24: 8, 25: 8, 26: 8, 27: 12, 28: 10, 29: 8, 30: 8}
-        for c, w in widths.items():
-            ws.column_dimensions[get_column_letter(c)].width = w
-        # Summary cols all get 12
         for c in range(self._SUMMARY_COL, self._WHY_COL):
-            ws.column_dimensions[get_column_letter(c)].width = 12
-        ws.column_dimensions[get_column_letter(self._WHY_COL)].width = 28
-        # Date cols
+            widths[c] = 12
+        widths[self._WHY_COL] = 28
         for c in range(self._DATE_COL_START, total_cols + 1):
-            ws.column_dimensions[get_column_letter(c)].width = 7
+            widths[c] = 7
+        for c, w in widths.items():
+            n = new_idx(c)
+            if n is not None:
+                ws.column_dimensions[get_column_letter(n)].width = w
 
     # ═══════════════════════════════════════════════════════════════
     #  DAILY BANDS sheet
@@ -984,7 +1568,9 @@ class ExcelReportGenerator:
             #  - this one stock lacks RS (e.g. <52 rows of history): fail
             #    CLOSED. It has not demonstrated market leadership, so it does
             #    not belong on a Weinstein shortlist.
-            if not rs_outage:
+            # Strict mode (only play outperformers): never bypass, even in an
+            # outage — an empty shortlist with a red banner beats an unfiltered one.
+            if not rs_outage or self._rs_strict():
                 if pd.isna(rs_ratio) or rs_ratio < min_rs:
                     continue
             if pd.isna(deliv_30d) or deliv_30d < min_deliv:
@@ -1055,10 +1641,11 @@ class ExcelReportGenerator:
 
         if not candidates:
             msg = (f"No stocks pass the shortlist filters "
-                   f"(stages={stages_ok}, RS>={min_rs}%, "
+                   f"(stages={stages_ok}, RS vs {self._rs_label()}>={min_rs}%, "
                    f"Dlv30>={min_deliv}%, ADV>={min_adv}cr)")
             if rs_outage:
-                msg += " — ⚠ RS vs NIFTY UNAVAILABLE THIS RUN (fetch and cache both failed)"
+                msg += (f" — ⚠ RS vs {self._rs_label()} UNAVAILABLE THIS RUN"
+                        + (" (strict RS rule: nothing can qualify)" if self._rs_strict() else ""))
             ws.cell(row=1, column=1, value=msg)
             ws.column_dimensions['A'].width = 60
             return
@@ -1087,7 +1674,6 @@ class ExcelReportGenerator:
         risk_penalty = rk.get('risk_penalty', 25.0)
         no_base_penalty = rk.get('no_base_penalty', 30.0)
 
-        n = len(candidates)
         rs_candidates = [c for c in candidates if c['has_rs']]
         sorted_by_rs = sorted(rs_candidates, key=lambda x: x['rs_ratio'])
         n_rs = len(sorted_by_rs)
@@ -1153,19 +1739,19 @@ class ExcelReportGenerator:
         # been cut — and because RS drove the ordering, the ones cut were not
         # a random half.
         title = (f"Shortlist — {len(candidates)} stocks "
-                 f"(Stage 2/2P, RS≥{min_rs}%, Dlv30≥{min_deliv}%, ADV≥{min_adv}cr)")
+                 f"(Stage 2/2P, RS vs {self._rs_label()}≥{min_rs}%, Dlv30≥{min_deliv}%, ADV≥{min_adv}cr)")
         if n_passed > len(candidates):
             title += f"  —  showing top {len(candidates)} of {n_passed} that passed (top_n={top_n})"
         if n_stale_excluded:
             title += f"  —  {n_stale_excluded} stale/delisted excluded"
         if rs_outage:
-            title += "  —  ⚠ RS vs NIFTY UNAVAILABLE THIS RUN"
+            title += f"  —  ⚠ RS vs {self._rs_label()} UNAVAILABLE THIS RUN"
         ws.cell(row=1, column=1, value=title)
         ws.cell(row=1, column=1).font = _FONT_RED_BOLD_SIZE14 if rs_outage else _FONT_BOLD_SIZE14
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=23)
 
         # ── Headers ──
-        headers = ['Rank', 'STOCK', 'MCAP', 'Sector', 'Stage', 'RS %',
+        headers = ['Rank', 'STOCK', 'MCAP', 'Sector', 'Stage', f'RS {self._rs_label()} %',
                    '52WH %', 'Wks▲', 'Dlv30', 'Dlv10', 'ADV cr',
                    'Cross', 'Vol Ratio', 'WMA Slope', 'Squeeze', 'Diverge',
                    'Promoter %', 'Pivot', '→Pivot %', 'Stop', '→Stop %',
@@ -1270,6 +1856,9 @@ class ExcelReportGenerator:
                 why.append(f"Ext{c['dist_pivot']:.0f}%")
             if pd.notna(c['dist_stop']) and c['dist_stop'] > 15:
                 why.append(f"Risk{c['dist_stop']:.0f}%")
+            _q = self._quality(c['ticker'])[0]
+            if _q and _q != 'N/A':
+                why.append(f"Q:{_q}")
             if c['has_ca']:
                 why.append('⚠CA-unfixed')
             elif c.get('had_ca'):
@@ -1427,6 +2016,10 @@ class ExcelReportGenerator:
             #               buy on the dip (tighter stop); NOT the same as a fresh breakout.
             #   WATCH     = base still forming — don't pre-empt it.
             turn_ok = wma_slope == 'Rising' and (cross_confirmed or rs_trend == 'Improving')
+            # Strict RS rule: a turnaround is only a BUY tier once the stock is
+            # actually outperforming the benchmark; until then it stays WATCH.
+            if self._rs_strict() and not (pd.notna(rs_ratio) and rs_ratio > 0):
+                turn_ok = False
             if stage == 'Stage 2' and turn_ok:
                 status = 'CONFIRMED'
             elif stage == 'Stage 2 (Pullback)' and turn_ok:
@@ -1483,13 +2076,15 @@ class ExcelReportGenerator:
                 "continuation buy on the dip (tighter stop), not a fresh breakout.  "
                 "WATCH = base still forming (RS/WMA turning but not yet crossed into markup) — "
                 "a bounce inside a downtrend is not a J. Corp-action-unresolved names are "
-                "excluded (a split can fake a J-shape).")
+                "excluded (a split can fake a J-shape)."
+                + (f"  CONFIRMED/PULLBACK also require RS vs {self._rs_label()} > 0 (strict rule)."
+                   if self._rs_strict() else ""))
         ws.cell(row=2, column=1, value=note)
         ws.cell(row=2, column=1).font = _FONT_ITALIC_SIZE11
         ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=19)
 
         headers = ['Rank', 'STOCK', 'MCAP', 'Sector', 'Stage', 'Status', 'Score',
-                   'RS %', 'RS Trend', '52WH %', '52WL %', 'WMA Slope', 'Wks▼',
+                   f'RS {self._rs_label()} %', 'RS Trend', '52WH %', '52WL %', 'WMA Slope', 'Wks▼',
                    'Cross', 'Dlv30', 'Dlv Trend', 'S1 Str', 'ADV cr', 'Signal']
         hdr_row = 3
         for idx, h in enumerate(headers):
@@ -1811,7 +2406,7 @@ class ExcelReportGenerator:
                                       'Stock_Information', 'ticker_metadata.json')
         if os.path.exists(metadata_path):
             try:
-                with open(metadata_path, 'r') as f:
+                with open(metadata_path, 'r', encoding='utf-8') as f:
                     return json.load(f)
             except Exception as e:
                 logger.warning(f"Could not load ticker metadata: {e}")

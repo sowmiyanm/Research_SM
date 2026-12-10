@@ -1,11 +1,15 @@
 """
-Calculation Module
-Handles all calculations: delivery %, MA36, WMA30, signals
+calculations.py — per-stock DAILY indicators used by the Report / Shortlist / Turnaround
+sheets (delivery %, volume, legacy weighted 30-week stage, RSI, 52-week levels, momentum,
+divergence, squeeze, pivots/stops, exit warnings) and the split/bonus price adjustment.
+
+The weekly Stage Analysis that drives the BUY/SELL actions (Signals, Holdings, Action Plan)
+lives in stage_analysis.py; its RS vs Nifty 500 replaces the legacy RS computed here
+(config stage_analysis.replace_legacy_rs).
 """
 
 import pandas as pd
 import numpy as np
-from datetime import datetime, timedelta
 import logging
 
 logger = logging.getLogger(__name__)
@@ -21,23 +25,12 @@ class StockCalculator:
         self.breakout_volume_multiplier = config.get('breakout_volume_multiplier', 2.0)
         self.weekly_wma_period = config.get('weekly_wma_period', 30)
         self.wma_slope_threshold = config.get('wma_slope_threshold_pct', 2.0)
-        # Single-day % move above which a price gap is treated as a suspected
-        # corporate action. Must stay above NSE's 20% circuit band -- see
-        # detect_corporate_actions() for the measured justification.
+        # One-day move (%) that must be explained by NSE's corporate-actions list
+        # (stays above NSE's 20% circuit band). See apply_corporate_actions().
         self.corp_action_gap_threshold = config.get('corp_action_gap_threshold_pct', 30.0)
-        # Back-adjust prices/volumes across detected splits & bonuses.
-        # See apply_corporate_action_adjustment(). Set false to restore the old
-        # behaviour (detect and exclude, but leave prices unadjusted).
+        # Back-adjust prices/volumes for the corporate actions in corporate_actions/.
+        # false = leave prices raw (big moves then count as unexplained).
         self.adjust_corporate_actions = config.get('adjust_corporate_actions', True)
-        # Only adjust price FALLS. Splits/bonuses (price down) are 62 of 68
-        # observed gaps and land on clean ratios; the handful of upward gaps
-        # do not match any consolidation ratio and may be data artefacts.
-        self.adjust_negative_gaps_only = config.get('adjust_negative_gaps_only', True)
-        # Turnover-continuity confirmation. A corporate action leaves the value
-        # traded unchanged (price halves, share count doubles): measured median
-        # 0.84. A genuine sell-off trades ~5x more value: measured median 4.29.
-        band = config.get('adjust_turnover_band', [0.2, 5.0])
-        self.adjust_turnover_band = (float(band[0]), float(band[1]))
         # Dead-band for the Improving/Weakening/Stable label on rs_trend.
         # Scale-dependent — see calculate_relative_strength.
         self.rs_trend_band = config.get('rs_trend_band', 3.0)
@@ -232,8 +225,9 @@ class StockCalculator:
             right_on='week_end_date',
             how='left'
         )
-        df['cross_above'] = df['cross_above'].fillna(False)
-        df['cross_below'] = df['cross_below'].fillna(False)
+        # explicit boolean dtype (pandas 3 no longer silently converts object → bool)
+        df['cross_above'] = df['cross_above'].astype('boolean').fillna(False).astype(bool)
+        df['cross_below'] = df['cross_below'].astype('boolean').fillna(False).astype(bool)
         if 'week_end_date' in df.columns:
             df.drop(columns=['week_end_date'], inplace=True)
 
@@ -534,201 +528,105 @@ class StockCalculator:
 
         return df
 
-    def detect_corporate_actions(self, df):
+    def apply_corporate_actions(self, df, ticker=None):
+        """Back-adjust prices and volumes for the corporate actions NSE lists for this
+        stock (corp_actions.py reads the CSV you download into corporate_actions/).
+
+        WHY: NSE bhav copies are unadjusted. A 1:1 bonus prints as a -50% overnight
+        gap and every indicator would read a crash. Prices before each ex-date are
+        multiplied by the action's factor (1:1 bonus 0.5, 1:5 split 0.2) and share
+        counts divided by it, so the series is continuous. In memory only: the cache
+        keeps the raw NSE prices, so nothing compounds across runs.
+
+        NO GUESSING from the size of a move. After adjusting, any one-day move above
+        corp_action_gap_threshold_pct (30%) that NSE's list does not explain is:
+          - inside the period your NSE file covers -> a REAL move (left as is;
+            price_move_verified = 'Yes');
+          - after that period (file not refreshed yet), or no file at all ->
+            UNEXPLAINED (corp_action_unresolved = 'Yes'): not adjusted, kept off
+            every buy list until the file is refreshed. Above 21% here, so a small
+            bonus (1:3 = -25%) after the file's end is caught too.
+
+        Columns added: adj_factor, corp_action_suspected ('Yes' on rows priced before
+        an applied action), corp_action_gap_dates, corp_action_gap_info (what was
+        applied), corp_action_unresolved, price_move_verified.
         """
-        Flag stocks with suspected corporate actions (splits, bonuses) that
-        create artificial price gaps in historical data.
-
-        Detection: look for single-day close-price changes beyond
-        corp_action_gap_threshold_pct (default 30%).
-
-        Why 30% and not 15%: NSE applies 20% price bands to most non-F&O
-        stocks, so a small/mid cap hitting the upper or lower circuit prints
-        a clean ±20.0% move that is NOT a corporate action. Measured over a
-        296-ticker sample, a 15% threshold flagged 83 stocks of which only 8
-        were genuine splits/bonuses — 74 of the 83 were 15-25% moves, mostly
-        exactly ±20.0% circuit hits. Because the shortlist excludes any stock
-        with a flag anywhere in its history, that quarantined ~25% of the
-        universe to catch 8 real events. At 30% the same sample yields 8 of 8
-        genuine actions and zero false positives (real splits/bonuses show up
-        at -45% to -90%: a 1:2 bonus is -50%, 1:5 is -80%).
-
-        Adds columns:
-          corp_action_suspected   — 'Yes' if any gap day found
-          corp_action_gap_dates   — semicolon-separated list of gap dates
-
-        The Excel report should grey-out or warn on these rows because
-        historical price levels before the gap are not comparable to
-        current levels without adjustment.
-        """
+        import corp_actions
         df = df.copy()
+        n = len(df)
+        df['adj_factor'] = 1.0
         df['corp_action_suspected'] = 'No'
         df['corp_action_gap_dates'] = ''
-        df['corp_action_gap_info'] = ''  # always present (see REQUIRED_COLUMNS note)
-
-        if len(df) < 2:
+        df['corp_action_gap_info'] = ''
+        df['corp_action_unresolved'] = 'No'
+        df['price_move_verified'] = ''
+        if n < 2:
             return df
 
-        # Compute day-over-day close change
-        close_prev = df['close'].shift(1)
-        close_curr = df['close']
+        data = corp_actions.load(self.config) if self.adjust_corporate_actions else \
+            {'events': {}, 'coverage': None}
+        evs = data['events'].get(str(ticker).upper(), []) if ticker else []
+        applied = corp_actions.row_factors(df, evs)
 
-        # pct_change: avoid inf when prev close is 0
+        dates = pd.to_datetime(df['date']).dt.normalize()
+        explained = set()
+        for ev in evs:                       # rows NSE has an entry for (even factor 1)
+            i = int(np.searchsorted(dates.values, np.datetime64(ev['date']), side='left'))
+            if 0 < i < n:
+                explained.add(i)
+
+        if applied:
+            factor = np.ones(n)
+            for i, f, _ in applied:
+                factor[:i] *= f
+            if np.all(np.isfinite(factor)) and np.all(factor > 0):
+                for col in ('close', 'high', 'low'):
+                    if col in df.columns:
+                        df[col] = df[col] * factor
+                for col in ('traded_quantity', 'delivery_quantity'):
+                    if col in df.columns:
+                        df[col] = df[col] / factor
+                df['adj_factor'] = factor
+                last_i = max(i for i, _, _ in applied)
+                df.loc[df.index[:last_i], 'corp_action_suspected'] = 'Yes'
+                info = [f"{dates.iloc[i]:%d-%b-%Y} {ev['text']} (x{f:.4g}"
+                        + (", from ex-date price" if ev.get('factor') is None and ev['kind'] != 'rights' else "")
+                        + ")" for i, f, ev in applied]
+                df['corp_action_gap_info'] = '; '.join(info)
+                for i, _, _ in applied:
+                    df.loc[df.index[i], 'corp_action_gap_dates'] = f"{dates.iloc[i]:%Y-%m-%d}"
+                logger.info(f"{ticker}: corporate actions applied - " + '; '.join(info))
+            else:
+                logger.warning(f"{ticker}: corporate-action factors invalid - prices left unadjusted")
+
+        # Whatever big move is left after adjusting
         with np.errstate(divide='ignore', invalid='ignore'):
-            pct_change = np.abs((close_curr - close_prev) / close_prev.replace(0, np.nan)) * 100
-
-        gap_threshold = self.corp_action_gap_threshold
-
-        gap_mask = pd.notna(pct_change) & (pct_change > gap_threshold)
-
-        # Exclude first data row (no prior close to compare)
-        if len(df) > 0:
-            gap_mask.iloc[0] = False
-
-        if gap_mask.any():
-            gap_dates = df.loc[gap_mask, 'date'].dt.strftime('%Y-%m-%d').tolist()
-            df.loc[gap_mask, 'corp_action_suspected'] = 'Yes'
-            for idx in gap_mask[gap_mask].index:
-                df.loc[idx, 'corp_action_gap_dates'] = df.loc[idx, 'date'].strftime('%Y-%m-%d')
-            df['corp_action_gap_info'] = '; '.join(gap_dates) if gap_dates else ''
-
-            # Also flag all rows BEFORE the earliest gap as suspect
-            # (historical prices are pre-adjustment)
-            earliest_gap_idx = gap_mask[gap_mask].index[0]
-            df.loc[:earliest_gap_idx, 'corp_action_suspected'] = 'Yes'
-
+            move = (df['close'] / df['close'].shift(1).replace(0, np.nan) - 1.0).abs() * 100
+        cov = data.get('coverage')
+        for pos in range(1, n):
+            mv = move.iloc[pos]
+            if pd.isna(mv):
+                continue
+            d = dates.iloc[pos]
+            covered = cov is not None and cov[0] <= d <= cov[1]
+            if pos in explained:
+                # (a residual over a multi-week hole in the data is real price movement)
+                if mv > self.corp_action_gap_threshold and (d - dates.iloc[pos - 1]).days <= 7:
+                    logger.warning(f"{ticker}: {mv:.0f}% move on {d:%d-%b-%Y} even after applying "
+                                   f"NSE's corporate action - check it; kept off the buy lists")
+                    df['corp_action_unresolved'] = 'Yes'
+                continue
+            if covered:
+                if mv > self.corp_action_gap_threshold:
+                    df.loc[df.index[pos], 'price_move_verified'] = 'Yes'     # real move
+            elif mv > (self.corp_action_gap_threshold if cov is None else 21.0):
+                df['corp_action_unresolved'] = 'Yes'
+                df.loc[df.index[pos], 'corp_action_gap_dates'] = f"{d:%Y-%m-%d}"
+                df['corp_action_suspected'] = df['corp_action_suspected'].where(
+                    df.index > df.index[pos], 'Yes')
+                logger.info(f"{ticker}: {mv:.0f}% move on {d:%d-%b-%Y} is after the corporate-actions "
+                            f"file's end - unexplained until you refresh corporate_actions/")
         return df
-
-    def apply_corporate_action_adjustment(self, df):
-        """Back-adjust prices and volumes across detected corporate actions.
-
-        WHY: NSE bhav copy is unadjusted at source. A 1:1 bonus prints as a
-        clean -50% overnight gap, which every downstream indicator then reads
-        as a crash — HDFCAMC showed "52W High -56%" and Stage 1 when it was
-        actually trading near its adjusted highs. Excluding those stocks (the
-        old behaviour) kept them out of the shortlist but also removed ~35 real
-        companies from the investable universe.
-
-        HOW: the gap ratio IS the adjustment factor. For HDFCAMC the close went
-        5336 -> 2679, a ratio of 0.502 — so every price before that date is
-        multiplied by 0.502 to bring it onto the post-bonus scale, and every
-        share count before it is divided by 0.502 (the share count doubled).
-        Multiple actions compound, so the factor for row j is the product of
-        the ratios of all gaps occurring after j.
-
-        Observed ratios land on clean corporate-action fractions, which is a
-        useful sanity check that these are real actions and not crashes:
-            HDFCAMC 0.502 (1:1)   V2RETAIL 0.1019 (1:9)
-            ZFCVINDIA 0.1654 (1:5)  TATAINVEST 0.1043 (1:9)
-
-        IMPORTANT: this runs in memory only. The cache keeps raw NSE data, so
-        the adjustment can never compound across runs, and reverting is just a
-        config flag. delivery_pct is a ratio of two quantities that scale
-        together, so it is mathematically unchanged.
-
-        Adds `adj_factor` (1.0 where nothing was adjusted).
-        """
-        df = df.copy()
-        df['adj_factor'] = 1.0
-        # 'unresolved' = a price discontinuity that is STILL present after this
-        # method has done what it can. This, not corp_action_suspected, is what
-        # the shortlist should exclude on: a stock we successfully corrected is
-        # safe to trade, whereas one we flagged but could not fix still has a
-        # broken price series.
-        df['corp_action_unresolved'] = 'No'
-
-        def _mark_unresolved(frame):
-            """Re-measure gaps on whatever prices we ended up with."""
-            if len(frame) < 2:
-                return frame
-            with np.errstate(divide='ignore', invalid='ignore'):
-                p = (frame['close'] / frame['close'].shift(1).replace(0, np.nan) - 1.0).abs() * 100
-            still = pd.notna(p) & (p > self.corp_action_gap_threshold)
-            if len(still) > 0:
-                still.iloc[0] = False
-            if still.any():
-                frame['corp_action_unresolved'] = 'Yes'
-            return frame
-
-        if not self.adjust_corporate_actions or len(df) < 2:
-            return _mark_unresolved(df)
-
-        close = df['close']
-        prev = close.shift(1)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            ratio = close / prev.replace(0, np.nan)
-            pct = (ratio - 1.0).abs() * 100
-
-        gap = pd.notna(pct) & (pct > self.corp_action_gap_threshold)
-        if len(gap) > 0:
-            gap.iloc[0] = False
-
-        # ── Gate 2: only adjust price FALLS ──────────────────────────────
-        if self.adjust_negative_gaps_only:
-            rejected_up = gap & (ratio > 1.0)
-            if rejected_up.any():
-                logger.info(f"Not adjusting {int(rejected_up.sum())} upward gap(s) "
-                            f"(adjust_negative_gaps_only) - left flagged instead")
-            gap = gap & (ratio < 1.0)
-
-        # ── Gate 3: turnover-continuity confirmation ─────────────────────
-        # A corporate action moves price and share count inversely, so the
-        # VALUE traded is continuous across the ex-date (measured median 0.84).
-        # A genuine sell-off large enough to clear the 30% gate would show
-        # panic volume instead (measured median 4.29 on -15%..-30% days).
-        # Failing this test does NOT mark the stock clean - the row stays
-        # flagged by detect_corporate_actions, so exclude_corp_action still
-        # protects the shortlist. The fallback is today's behaviour, not a
-        # wrong adjustment.
-        lo, hi = self.adjust_turnover_band
-        if gap.any() and 'traded_quantity' in df.columns:
-            turnover = df['close'] * df['traded_quantity']
-            with np.errstate(divide='ignore', invalid='ignore'):
-                tno_ratio = turnover / turnover.shift(1).replace(0, np.nan)
-            confirmed = gap & pd.notna(tno_ratio) & tno_ratio.between(lo, hi)
-            unconfirmed = gap & ~confirmed
-            if unconfirmed.any():
-                for idx in unconfirmed[unconfirmed].index:
-                    logger.warning(
-                        f"Gap of {pct.loc[idx]:.1f}% NOT adjusted - turnover ratio "
-                        f"{tno_ratio.loc[idx]:.2f} outside [{lo}, {hi}], so this looks "
-                        f"more like genuine trading than a corporate action. "
-                        f"Left flagged for exclusion instead."
-                    )
-            gap = confirmed
-
-        if not gap.any():
-            return _mark_unresolved(df)
-
-        # factor[j] = product of gap ratios strictly AFTER j
-        n = len(df)
-        factor = np.ones(n)
-        run = 1.0
-        for j in range(n - 2, -1, -1):
-            if bool(gap.iloc[j + 1]) and pd.notna(ratio.iloc[j + 1]):
-                run *= float(ratio.iloc[j + 1])
-            factor[j] = run
-
-        # Guard: a factor of 0 or a non-finite value would wipe the series out.
-        if not np.all(np.isfinite(factor)) or np.any(factor <= 0):
-            logger.warning("Corporate-action adjustment produced a non-finite/zero factor "
-                           "- leaving prices unadjusted for this ticker")
-            return _mark_unresolved(df)
-
-        for col in ('close', 'high', 'low'):
-            if col in df.columns:
-                df[col] = df[col] * factor
-        # Share counts move inversely to price
-        for col in ('traded_quantity', 'delivery_quantity'):
-            if col in df.columns:
-                df[col] = df[col] / factor
-
-        df['adj_factor'] = factor
-        n_adj = int((factor != 1.0).sum())
-        logger.info(f"Applied corporate-action adjustment to {n_adj} rows "
-                    f"({int(gap.sum())} action(s); factors "
-                    f"{sorted({round(float(r), 4) for r in ratio[gap].dropna()})})")
-        return _mark_unresolved(df)
 
     def calculate_52week_metrics(self, df, nse_52w_data=None):
         """
@@ -1203,25 +1101,6 @@ class StockCalculator:
 
         return df
 
-    def calculate_exit_score(self, df):
-        """
-        REMOVED — Exit Score (0-10) has been retired.
-        The composite score was a weighted black box with the same problems
-        as the Accumulation Score: equal weighting across factors, a -0.95%
-        Lower High on a 20-day window counted the same as a Stage 3 transition,
-        and the single number hid which risk was actually firing.
-
-        The replacement is the individual exit-signal columns already rendered
-        on the Report sheet — Cross Below WMA, Distribution Alert, Stage 3
-        Alert, Trend Break, Deliv Momentum, Vol Spike Down — read together
-        rather than collapsed into one opaque number.
-
-        Kept as a no-op stub so callers don't break.
-        """
-        df = df.copy()
-        df['exit_score'] = 0
-        return df
-
     def calculate_stage1_alert(self, df):
         """
         Calculate Stage 1 Alert - identifies stocks in basing phase showing exceptional volume activity
@@ -1390,7 +1269,6 @@ class StockCalculator:
                 continue
 
             win_high = highs[start:end]
-            win_low = lows[start:end]
             if len(win_high) == 0 or not np.isfinite(win_high).any():
                 continue
 
@@ -1444,30 +1322,8 @@ class StockCalculator:
 
         return df
 
-    def calculate_accumulation_score(self, df):
-        """
-        REMOVED — Accumulation Score (0-7) has been retired.
-        The composite score was a weighted black box that could hide which
-        specific factor was driving the rating, and with equal weighting across
-        factors it penalized pullback entries (a -1% monthly ROC got zero for
-        Factor 1 even when every other signal was strong).
-
-        The replacement is holistic: the Report sheet shows all the raw data
-        (delivery %, volume, RS vs NIFTY, momentum alignment, divergence,
-        squeeze, etc.) side by side so the analyst can see the full picture
-        rather than relying on a single opaque number. The Shortlist ranks on
-        RS vs NIFTY plus a bonus for fresh cross-above / Triple Confirm signals
-        — simpler, transparent, and aligned with Weinstein's core rule of
-        buying market leaders.
-
-        Kept as a no-op stub so callers don't break.
-        """
-        df = df.copy()
-        df['accum_score'] = 0
-        return df
-
     def process_ticker_data(self, df, nse_52w_data=None, nifty_df=None,
-                            promoter_data=None, financial_data=None):
+                            promoter_data=None, financial_data=None, ticker=None):
         """
         Process all calculations for a ticker
 
@@ -1522,14 +1378,10 @@ class StockCalculator:
                 )
         df = df.reset_index(drop=True)
 
-        # Detect corporate actions (splits/bonuses) — must run before any
-        # technical indicator that depends on historically comparable prices
-        df = self.detect_corporate_actions(df)
-
-        # ...then actually FIX them, so every indicator below sees a single,
-        # continuous price series. Runs immediately after detection and before
-        # anything reads `close`. In-memory only; the cache stays raw.
-        df = self.apply_corporate_action_adjustment(df)
+        # Corporate actions (splits/bonuses/rights/demergers from NSE's list) — must
+        # run before anything reads `close`, so every indicator sees one continuous
+        # price series. In memory only; the cache stays raw.
+        df = self.apply_corporate_actions(df, ticker)
 
         # Calculate delivery percentage
         df = self.calculate_delivery_percentage(df)
@@ -1594,14 +1446,8 @@ class StockCalculator:
         # Base / pivot / stop levels (needs weekly_wma30 from calculate_weekly_wma)
         df = self.calculate_base_levels(df)
 
-        # Calculate accumulation score
-        df = self.calculate_accumulation_score(df)
-
         # Calculate exit signals (sell signals)
         df = self.calculate_exit_signals(df)
-
-        # Calculate exit score
-        df = self.calculate_exit_score(df)
 
         # Calculate Stage 1 Alert
         df = self.calculate_stage1_alert(df)
