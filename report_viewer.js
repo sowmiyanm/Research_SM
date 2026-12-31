@@ -1,0 +1,328 @@
+"use strict";
+
+const PAGE_SIZE = 100;
+const state = {
+  sheets: [],
+  currentSheet: null,
+  rows: [],
+  columnFormats: [],
+  headerRow: 1,
+  headerCandidates: [],
+  filteredRows: [],
+  page: 0,
+  sortColumn: null,
+  sortDirection: 1,
+};
+
+const elements = {
+  reportMeta: document.getElementById("report-meta"),
+  tabs: document.getElementById("sheet-tabs"),
+  status: document.getElementById("status"),
+  tableScroll: document.getElementById("table-scroll"),
+  table: document.getElementById("data-table"),
+  search: document.getElementById("search-input"),
+  filterColumn: document.getElementById("filter-column"),
+  filterValue: document.getElementById("filter-value"),
+  headerRow: document.getElementById("header-row"),
+  rowCount: document.getElementById("row-count"),
+  pagination: document.getElementById("pagination"),
+  previous: document.getElementById("previous-page"),
+  next: document.getElementById("next-page"),
+  pageLabel: document.getElementById("page-label"),
+  reload: document.getElementById("reload-button"),
+  clear: document.getElementById("clear-button"),
+};
+
+function excelColumnName(index) {
+  let number = index + 1;
+  let name = "";
+  while (number > 0) {
+    const remainder = (number - 1) % 26;
+    name = String.fromCharCode(65 + remainder) + name;
+    number = Math.floor((number - 1) / 26);
+  }
+  return name;
+}
+
+function columnLabels() {
+  const header = state.rows.find((row) => row.excelRow === state.headerRow);
+  const used = new Map();
+  return state.columnFormats.map((_format, index) => {
+    const value = header ? header.values[index] : null;
+    const base = value === null || value === undefined || String(value).trim() === ""
+      ? excelColumnName(index)
+      : String(value).trim();
+    const count = (used.get(base) || 0) + 1;
+    used.set(base, count);
+    return count > 1 ? `${base} (${excelColumnName(index)})` : base;
+  });
+}
+
+function formatNumber(value, format) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return String(value ?? "");
+  const pattern = String(format || "General").split(";")[0];
+  const decimalPattern = pattern.match(/\.([0#]+)/);
+  const decimals = decimalPattern ? decimalPattern[1].length : 0;
+  const options = { minimumFractionDigits: decimals, maximumFractionDigits: decimals };
+  if (pattern.includes("%")) {
+    const scaled = value * 100;
+    const rendered = Math.abs(scaled).toLocaleString("en-IN", options);
+    const sign = scaled < 0 ? "-" : (pattern.trim().startsWith("+") && scaled > 0 ? "+" : "");
+    return `${sign}${rendered}%`;
+  }
+  const rendered = Math.abs(value).toLocaleString("en-IN", options);
+  const sign = value < 0 ? "-" : (pattern.trim().startsWith("+") && value > 0 ? "+" : "");
+  const currency = pattern.includes("₹") ? "₹" : pattern.includes("$") ? "$" : "";
+  return `${sign}${currency}${rendered}`;
+}
+
+function displayValue(value, format) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "number") return formatNumber(value, format);
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        ...(value.includes("T") && !value.endsWith("T00:00:00")
+          ? { timeStyle: "short" }
+          : {}),
+      }).format(date);
+    }
+  }
+  return String(value);
+}
+
+function showStatus(message, isError = false) {
+  elements.status.hidden = false;
+  elements.status.textContent = message;
+  elements.status.classList.toggle("error", isError);
+  elements.tableScroll.hidden = true;
+  elements.pagination.hidden = true;
+  elements.rowCount.textContent = "";
+}
+
+async function requestJson(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
+  return payload;
+}
+
+function renderTabs() {
+  elements.tabs.replaceChildren();
+  for (const sheet of state.sheets) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "sheet-tab";
+    button.textContent = sheet.name;
+    button.classList.toggle("active", sheet.name === state.currentSheet);
+    button.setAttribute("aria-current", sheet.name === state.currentSheet ? "page" : "false");
+    button.addEventListener("click", () => loadSheet(sheet.name));
+    elements.tabs.append(button);
+  }
+}
+
+async function loadSheet(name) {
+  state.currentSheet = name;
+  state.page = 0;
+  state.sortColumn = null;
+  state.sortDirection = 1;
+  elements.search.value = "";
+  elements.filterValue.value = "";
+  renderTabs();
+  showStatus(`Loading ${name}…`);
+  try {
+    const payload = await requestJson(`/api/sheet?name=${encodeURIComponent(name)}`);
+    state.rows = payload.data;
+    state.columnFormats = payload.columnFormats;
+    state.headerRow = payload.headerRow;
+    state.headerCandidates = payload.headerCandidates;
+    renderHeaderOptions();
+    renderFilterOptions();
+    updateRows();
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+function renderHeaderOptions() {
+  elements.headerRow.replaceChildren();
+  for (const rowNumber of state.headerCandidates) {
+    const option = document.createElement("option");
+    option.value = String(rowNumber);
+    option.textContent = `Row ${rowNumber}`;
+    elements.headerRow.append(option);
+  }
+  elements.headerRow.value = String(state.headerRow);
+}
+
+function renderFilterOptions() {
+  const selected = elements.filterColumn.value;
+  elements.filterColumn.replaceChildren();
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "No column filter";
+  elements.filterColumn.append(none);
+  columnLabels().forEach((label, index) => {
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = label;
+    elements.filterColumn.append(option);
+  });
+  if ([...elements.filterColumn.options].some((option) => option.value === selected)) {
+    elements.filterColumn.value = selected;
+  }
+}
+
+function updateRows() {
+  const query = elements.search.value.trim().toLocaleLowerCase();
+  const filterIndex = elements.filterColumn.value === "" ? -1 : Number(elements.filterColumn.value);
+  const filterValue = elements.filterValue.value.trim().toLocaleLowerCase();
+  let rows = state.rows.filter((row) => {
+    if (query && !row.values.some((value) => String(value ?? "").toLocaleLowerCase().includes(query))) {
+      return false;
+    }
+    if (filterIndex >= 0 && filterValue
+        && !String(row.values[filterIndex] ?? "").toLocaleLowerCase().includes(filterValue)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (state.sortColumn !== null) {
+    const index = state.sortColumn;
+    const direction = state.sortDirection;
+    rows = rows.slice().sort((left, right) => {
+      const a = left.values[index];
+      const b = right.values[index];
+      if (a === b) return left.excelRow - right.excelRow;
+      if (a === null || a === undefined || a === "") return 1;
+      if (b === null || b === undefined || b === "") return -1;
+      if (typeof a === "number" && typeof b === "number") return (a - b) * direction;
+      return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" }) * direction;
+    });
+  }
+
+  state.filteredRows = rows;
+  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  state.page = Math.min(state.page, pageCount - 1);
+  renderTable();
+}
+
+function renderTable() {
+  const labels = columnLabels();
+  const start = state.page * PAGE_SIZE;
+  const visibleRows = state.filteredRows.slice(start, start + PAGE_SIZE);
+  const thead = document.createElement("thead");
+  const header = document.createElement("tr");
+  const rowLabel = document.createElement("th");
+  rowLabel.textContent = "Excel row";
+  header.append(rowLabel);
+
+  labels.forEach((label, index) => {
+    const th = document.createElement("th");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "sort-button";
+    button.textContent = label || excelColumnName(index);
+    const marker = state.sortColumn === index ? (state.sortDirection === 1 ? " ↑" : " ↓") : " ↕";
+    button.append(document.createTextNode(marker));
+    button.title = `Sort by ${label}`;
+    button.addEventListener("click", () => {
+      if (state.sortColumn === index) state.sortDirection *= -1;
+      else {
+        state.sortColumn = index;
+        state.sortDirection = 1;
+      }
+      updateRows();
+    });
+    th.append(button);
+    header.append(th);
+  });
+  thead.append(header);
+
+  const tbody = document.createElement("tbody");
+  for (const row of visibleRows) {
+    const tr = document.createElement("tr");
+    if (row.excelRow === state.headerRow) tr.className = "excel-header-row";
+    const rowNumber = document.createElement("td");
+    rowNumber.textContent = String(row.excelRow);
+    tr.append(rowNumber);
+    row.values.forEach((value, index) => {
+      const td = document.createElement("td");
+      td.textContent = displayValue(value, state.columnFormats[index]);
+      if (typeof value === "number") td.classList.add("numeric");
+      if (value !== null && value !== undefined) td.title = String(value);
+      tr.append(td);
+    });
+    tbody.append(tr);
+  }
+  elements.table.replaceChildren(thead, tbody);
+  elements.status.hidden = true;
+  elements.tableScroll.hidden = false;
+
+  const pageCount = Math.max(1, Math.ceil(state.filteredRows.length / PAGE_SIZE));
+  elements.pagination.hidden = false;
+  elements.previous.disabled = state.page === 0;
+  elements.next.disabled = state.page + 1 >= pageCount;
+  elements.pageLabel.textContent = `Page ${state.page + 1} of ${pageCount}`;
+  elements.rowCount.textContent =
+    `${state.filteredRows.length.toLocaleString()} of ${state.rows.length.toLocaleString()} rows`;
+}
+
+async function loadReport() {
+  showStatus("Loading the latest generated report…");
+  elements.tabs.replaceChildren();
+  try {
+    const payload = await requestJson("/api/sheets");
+    state.sheets = payload.sheets;
+    elements.reportMeta.textContent = `${payload.report} · modified ${payload.modified}`;
+    if (!state.sheets.length) {
+      showStatus("The latest report contains no worksheets.", true);
+      return;
+    }
+    await loadSheet(state.sheets[0].name);
+  } catch (error) {
+    elements.reportMeta.textContent = "Report unavailable";
+    showStatus(error.message, true);
+  }
+}
+
+elements.search.addEventListener("input", () => {
+  state.page = 0;
+  updateRows();
+});
+elements.filterValue.addEventListener("input", () => {
+  state.page = 0;
+  updateRows();
+});
+elements.filterColumn.addEventListener("change", () => {
+  state.page = 0;
+  updateRows();
+});
+elements.headerRow.addEventListener("change", () => {
+  state.headerRow = Number(elements.headerRow.value);
+  renderFilterOptions();
+  updateRows();
+});
+elements.previous.addEventListener("click", () => {
+  state.page = Math.max(0, state.page - 1);
+  renderTable();
+});
+elements.next.addEventListener("click", () => {
+  state.page += 1;
+  renderTable();
+});
+elements.reload.addEventListener("click", loadReport);
+elements.clear.addEventListener("click", () => {
+  elements.search.value = "";
+  elements.filterValue.value = "";
+  elements.filterColumn.value = "";
+  state.sortColumn = null;
+  state.sortDirection = 1;
+  state.page = 0;
+  updateRows();
+});
+
+loadReport();

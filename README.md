@@ -919,9 +919,50 @@ computer is changed.
 >
 > The everyday tasks don't need this; `run.sh` / `run.bat` do it for you.
 
+### Optional: local report viewer
+
+To browse every sheet in the latest generated report without changing the workbook or
+other data files, run this from the `Research_SM` folder:
+
+```powershell
+.\.venv\Scripts\python.exe web_viewer.py
+```
+
+It opens a read-only page at `http://127.0.0.1:8766/` with worksheet tabs, global search,
+column filtering, sorting, pagination, and a selectable row for column labels. Use
+**Reload report** after generating a new workbook. The viewer only binds to localhost and
+reads the report; press Ctrl+C in the terminal to stop it.
+
 Also do the one-time [Kite fundamentals export](#fundamentals--quality-label), download the
 [NSE corporate-actions CSV](#corporate-actions-splits-bonuses-rights-demergers) into
 `corporate_actions/`, and fill in [holdings.csv](#your-holdings--holdingscsv).
+
+### Optional: Kite Connect local login
+
+For a local Kite Connect app, register the redirect URL as exactly
+`http://localhost:8765/` in the Kite developer console. Copy `.env.example` to `.env`,
+enter the app's API key and API secret, then run:
+
+```powershell
+.\.venv\Scripts\python.exe kite_login.py
+```
+
+The script opens the Kite login page, receives the one-time request token on localhost,
+verifies the resulting session, and saves the daily access token in `.env`. The token
+expires at 6 AM the next day, so run the login again after it expires. `.env` is ignored
+by Git; do not share it or commit it. The local login only tests authentication and does
+not add historical or live market data to the report.
+
+To see which read-only account APIs your app can access, run:
+
+```powershell
+.\.venv\Scripts\python.exe kite_capabilities.py
+```
+
+It checks profile, holdings, positions, today's orders and trades, GTT triggers, auctions,
+and margins. It prints availability and record counts only—not holdings, balances, or
+order details, and writes no output files. Historical candles and live quotes are not
+checked because they require the Connect tier.
 
 > **Moving the cache between computers:** price files (`data_cache/*.pkl`) saved by one pandas
 > version may not open in another. The program then quietly uses the Excel copies in

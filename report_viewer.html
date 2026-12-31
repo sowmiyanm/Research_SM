@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Market Research Report Viewer</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">LOCAL · READ ONLY</p>
+      <h1>Market Research</h1>
+      <p id="report-meta" class="muted">Loading latest report…</p>
+    </div>
+    <button id="reload-button" class="secondary-button" type="button">Reload report</button>
+  </header>
+
+  <nav id="sheet-tabs" class="sheet-tabs" aria-label="Report worksheets"></nav>
+
+  <main>
+    <section class="toolbar" aria-label="Table controls">
+      <label class="control search-control">
+        <span>Search this sheet</span>
+        <input id="search-input" type="search" placeholder="Search all cells…">
+      </label>
+      <label class="control">
+        <span>Filter column</span>
+        <select id="filter-column">
+          <option value="">No column filter</option>
+        </select>
+      </label>
+      <label class="control filter-value-control">
+        <span>Contains</span>
+        <input id="filter-value" type="search" placeholder="Type a value…">
+      </label>
+      <label class="control header-control">
+        <span>Column labels from row</span>
+        <select id="header-row"></select>
+      </label>
+      <button id="clear-button" class="secondary-button" type="button">Clear filters</button>
+      <p id="row-count" class="row-count" aria-live="polite"></p>
+    </section>
+
+    <section class="table-card" aria-label="Worksheet data">
+      <div id="status" class="status">Choose a worksheet to begin.</div>
+      <div id="table-scroll" class="table-scroll" hidden>
+        <table id="data-table"></table>
+      </div>
+      <footer id="pagination" class="pagination" hidden>
+        <button id="previous-page" class="secondary-button" type="button">Previous</button>
+        <span id="page-label" class="muted"></span>
+        <button id="next-page" class="secondary-button" type="button">Next</button>
+      </footer>
+    </section>
+    <p class="privacy-note">This page runs on this computer and only reads the latest report workbook. It does not edit or save report data.</p>
+  </main>
+</body>
+</html>

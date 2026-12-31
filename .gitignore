@@ -17,6 +17,9 @@ data_cache_backup_*/
 data_cache_failed_*/
 
 # machine-specific / local
+.env
+.env.*
+!.env.example
 data_cache/.cache_repair.json
 .claude/
 stock_screener.log
