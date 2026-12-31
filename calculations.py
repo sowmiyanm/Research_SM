@@ -198,26 +198,11 @@ class StockCalculator:
             weekly_data.loc[weekly_data.index[i], 'weeks_above_wma'] = above_count
             weekly_data.loc[weekly_data.index[i], 'weeks_below_wma'] = below_count
 
-        # Merge back to daily data. Cross flags are computed at the WEEKLY
-        # level — they should only be TRUE on the week-end row (Friday or
-        # last trading day of the week), not broadcast to every daily row.
-        #
-        # NOTE (look-ahead): weekly_wma30 / wma_slope / weeks_above_wma /
-        # weeks_below_wma / stage are per-week values broadcast to EVERY daily
-        # row of that week, so a mid-week row (e.g. a Monday) carries values
-        # derived from that week's later (Friday) close. This is safe for live
-        # use — every consumer (Report/Shortlist/Turnaround) reads only the
-        # latest row, and the current partial week aggregates only data through
-        # today — but it makes intra-week HISTORICAL rows unsafe to backtest on.
-        # If you ever read a non-week-end historical row, shift these weekly
-        # columns by one week first to avoid future leakage.
-        daily_metrics = ['week', 'weekly_wma30', 'weeks_above_wma',
-                         'weeks_below_wma', 'wma_slope']
-        df = df.merge(
-            weekly_data[daily_metrics],
-            on='week',
-            how='left'
-        )
+        # A historical Monday must never use the following Friday's close.
+        # Only publish each weekly aggregate from its last observation onward.
+        metrics = ['weekly_wma30', 'weeks_above_wma', 'weeks_below_wma', 'wma_slope']
+        weekly = weekly_data.set_index('week_end_date')[metrics]
+        df[metrics] = weekly.reindex(pd.DatetimeIndex(df['date']), method='ffill').set_axis(df.index)
         # Merge cross flags separately, keyed by date (week_end_date)
         df = df.merge(
             weekly_data[['week_end_date', 'cross_above', 'cross_below']],
@@ -234,9 +219,8 @@ class StockCalculator:
         # Calculate weekly average volume ratio for volume-confirmed cross detection
         # Group daily vol_ratio by week and compute mean
         if 'vol_ratio' in df.columns:
-            weekly_vol = df.groupby('week')['vol_ratio'].mean().reset_index()
-            weekly_vol.columns = ['week', 'week_avg_vol_ratio']
-            df = df.merge(weekly_vol, on='week', how='left')
+            df['week_avg_vol_ratio'] = (df.groupby('week')['vol_ratio'].expanding()
+                                          .mean().droplevel(0))
 
             # Volume-confirmed cross: cross occurred AND week's avg volume > N× MA
             # (Weinstein standard: 2×, configurable via breakout_volume_multiplier)
@@ -614,13 +598,13 @@ class StockCalculator:
                 if mv > self.corp_action_gap_threshold and (d - dates.iloc[pos - 1]).days <= 7:
                     logger.warning(f"{ticker}: {mv:.0f}% move on {d:%d-%b-%Y} even after applying "
                                    f"NSE's corporate action - check it; kept off the buy lists")
-                    df['corp_action_unresolved'] = 'Yes'
+                    df.loc[df.index[pos:], 'corp_action_unresolved'] = 'Yes'
                 continue
             if covered:
                 if mv > self.corp_action_gap_threshold:
                     df.loc[df.index[pos], 'price_move_verified'] = 'Yes'     # real move
             elif mv > (self.corp_action_gap_threshold if cov is None else 21.0):
-                df['corp_action_unresolved'] = 'Yes'
+                df.loc[df.index[pos:], 'corp_action_unresolved'] = 'Yes'
                 df.loc[df.index[pos], 'corp_action_gap_dates'] = f"{d:%Y-%m-%d}"
                 df['corp_action_suspected'] = df['corp_action_suspected'].where(
                     df.index > df.index[pos], 'Yes')

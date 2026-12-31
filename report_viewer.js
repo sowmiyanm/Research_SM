@@ -1,7 +1,9 @@
 "use strict";
 
 const PAGE_SIZE = 100;
+let requestId = 0;
 const state = {
+  version: null,
   sheets: [],
   currentSheet: null,
   rows: [],
@@ -61,6 +63,7 @@ function columnLabels() {
 function formatNumber(value, format) {
   if (typeof value !== "number" || !Number.isFinite(value)) return String(value ?? "");
   const pattern = String(format || "General").split(";")[0];
+  if (pattern === "General") return String(value);
   const decimalPattern = pattern.match(/\.([0#]+)/);
   const decimals = decimalPattern ? decimalPattern[1].length : 0;
   const options = { minimumFractionDigits: decimals, maximumFractionDigits: decimals };
@@ -123,7 +126,8 @@ function renderTabs() {
   }
 }
 
-async function loadSheet(name) {
+async function loadSheet(name, canReload = true) {
+  const id = ++requestId;
   state.currentSheet = name;
   state.page = 0;
   state.sortColumn = null;
@@ -134,6 +138,11 @@ async function loadSheet(name) {
   showStatus(`Loading ${name}…`);
   try {
     const payload = await requestJson(`/api/sheet?name=${encodeURIComponent(name)}`);
+    if (id !== requestId) return;
+    if (payload.version !== state.version) {
+      if (canReload) return loadReport(name, false);
+      throw new Error("The report changed again. Please reload.");
+    }
     state.rows = payload.data;
     state.columnFormats = payload.columnFormats;
     state.headerRow = payload.headerRow;
@@ -142,7 +151,7 @@ async function loadSheet(name) {
     renderFilterOptions();
     updateRows();
   } catch (error) {
-    showStatus(error.message, true);
+    if (id === requestId) showStatus(error.message, true);
   }
 }
 
@@ -251,7 +260,7 @@ function renderTable() {
     tr.append(rowNumber);
     row.values.forEach((value, index) => {
       const td = document.createElement("td");
-      td.textContent = displayValue(value, state.columnFormats[index]);
+      td.textContent = displayValue(value, row.formats?.[index] ?? "General");
       if (typeof value === "number") td.classList.add("numeric");
       if (value !== null && value !== undefined) td.title = String(value);
       tr.append(td);
@@ -271,19 +280,24 @@ function renderTable() {
     `${state.filteredRows.length.toLocaleString()} of ${state.rows.length.toLocaleString()} rows`;
 }
 
-async function loadReport() {
+async function loadReport(preferred = null, canReload = true) {
+  const id = ++requestId;
   showStatus("Loading the latest generated report…");
   elements.tabs.replaceChildren();
   try {
     const payload = await requestJson("/api/sheets");
+    if (id !== requestId) return;
+    state.version = payload.version;
     state.sheets = payload.sheets;
     elements.reportMeta.textContent = `${payload.report} · modified ${payload.modified}`;
     if (!state.sheets.length) {
       showStatus("The latest report contains no worksheets.", true);
       return;
     }
-    await loadSheet(state.sheets[0].name);
+    const sheet = state.sheets.find((item) => item.name === preferred) ?? state.sheets[0];
+    await loadSheet(sheet.name, canReload);
   } catch (error) {
+    if (id !== requestId) return;
     elements.reportMeta.textContent = "Report unavailable";
     showStatus(error.message, true);
   }
@@ -314,7 +328,7 @@ elements.next.addEventListener("click", () => {
   state.page += 1;
   renderTable();
 });
-elements.reload.addEventListener("click", loadReport);
+elements.reload.addEventListener("click", () => loadReport(state.currentSheet));
 elements.clear.addEventListener("click", () => {
   elements.search.value = "";
   elements.filterValue.value = "";

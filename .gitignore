@@ -23,3 +23,6 @@ data_cache_failed_*/
 data_cache/.cache_repair.json
 .claude/
 stock_screener.log
+
+# Generated offline backtest reports
+/backtest_output/

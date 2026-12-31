@@ -46,8 +46,9 @@
 | 21 | **Corporate actions from NSE's own CSV** (bonus/split/rights/demerger) instead of guessing from the size of a fall; second-review fixes (no buys on unexplained moves anywhere, partial weeks, PEAD on the weekly stage) | Splits must never look like crashes, and crashes never like splits | `corp_actions.py`, folder `corporate_actions/` (refresh monthly), README §10 |
 | 20 | Reviews 10–12 merged into one file | One place for open items and every fix | `docs/REVIEWS.md` |
 
-**Not done (known open items, §8 and docs/REVIEWS.md §1 'Open items'):** the buy signals still lack a long-history backtest; the
-Shortlist and Turnaround sheets still use the old stage logic; 8 stocks have no quarterly results.
+**Update, 31 December 2026.** Run `bash run.sh backtest` or `run.bat backtest`
+for an offline replay. [Inputs and interpretation](docs/BACKTEST.md) explain the
+coverage limits. The ranked sheets share the weekly stage by default.
 
 ---
 
@@ -211,8 +212,8 @@ git checkout -- quarterly_results.py
 1. **The buy signals are unproven.** About 16 months of history showed no edge, but the sample
    was dominated by one market phase (docs/REVIEWS.md §3). Paper-trade first (README §6.4), and ideally
    backfill 5+ years and re-test.
-2. **Shortlist and Turnaround still use the old daily stage** (it can confuse bases and tops). Use
-   the Signals sheet's stage for decisions.
+2. **The ranking indicators differ.** Stage is shared by default, while weighted averages and
+   delivery filters are specific to individual rankings.
 3. **8 stocks without quarterly results:** ABBOTINDIA, ICICIPRULI, BAYERCROP, MAHSCOOTER,
    GUJGASLTD, HEG and MCX (nothing on NSE's feed; check whether renamed or delisted) and
    NIVABUPA (format not yet recognised; use §5c).

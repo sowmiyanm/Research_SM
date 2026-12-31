@@ -22,6 +22,9 @@ This module only READS results computed elsewhere; it never changes them.
 
 import logging
 from datetime import datetime
+from decimal import Decimal, ROUND_DOWN
+
+from stage_analysis import entry_limit
 
 import numpy as np
 import pandas as pd
@@ -94,13 +97,14 @@ def position_action(r, holding=None, missed_sell_weeks=8, stale=False):
         return "STALE", False
     action = r["action"]
     if action == "ADD":
-        action = "ADD"            # still meaningful for a holder: optional top-up
+        if entry_status(r, r.get("max_entry_ext_pct", 8.0))[0] != "valid":
+            action = "HOLD-WATCH"
     elif action in ("BUY", "HOLD", "BUY?", "ADD?", "BUY-EXT"):
         action = "HOLD"
     elif action == "EXIT-ZONE":
         action = "TIGHTEN"
     elif action == "NO-BUY":
-        action = "HOLD-WEAK"       # trend OK but lagging the benchmark: don't add
+        action = "HOLD-WEAK"
     elif action in ("BASE", "WATCH"):
         action = "HOLD-WATCH"      # Stage 1: dead money; no adding until Stage 2
     elif action == "AVOID" and r["stage"] == 4:
@@ -114,22 +118,25 @@ def position_action(r, holding=None, missed_sell_weeks=8, stale=False):
         wk = pd.Timestamp(r["last_signal_week"])
         bought = _parse_date((holding or {}).get("buy_date"))
         recent = (pd.Timestamp(r["week_end"]) - wk).days <= 7 * missed_sell_weeks
-        if recent and not (pd.notna(bought) and bought > wk):
+        if recent and pd.isna(bought):
+            action = "CHECK-DATE"
+        elif recent and bought <= wk:
             action = "SELL"
     return action, stop_hit
 
 
 _DO = {
+    "CHECK-DATE": "earlier SELL found. Verify purchase date before applying that exit",
     "SELL": "exit: the weekly trend has broken",
     "TIGHTEN": "keep, but raise your exit to the stop shown (trend is topping)",
     "WARN": "keep, alert: closed a week below a still-rising line",
     "HOLD-WATCH": "keep, don't add: resting or dipping, watch the stop",
-    "HOLD-WEAK": "keep, don't add: lagging the market",
+    "HOLD-WEAK": "keep, do not add. Check the signal reason",
     "HOLD": "keep: trend healthy",
     "ADD": "keep; optional top-up (it reclaimed a rising line, RS > 0)",
     "STALE": "CHECK: price data stopped updating (suspended / renamed / failed download) - no signal",
 }
-_ORDER = ["SELL", "STALE", "TIGHTEN", "WARN", "HOLD-WATCH", "HOLD-WEAK", "ADD", "HOLD"]
+_ORDER = ["SELL", "CHECK-DATE", "STALE", "TIGHTEN", "WARN", "HOLD-WATCH", "HOLD-WEAK", "ADD", "HOLD"]
 
 
 def _num(v):
@@ -188,7 +195,11 @@ def entry_status(r, ext_max):
     catch-up list and the buy/watch sections so they never disagree.
     Returns (state, text) with state in valid / hold / missed / invalid."""
     from stage_analysis import STAGE_NAMES
-    line = r.get("sma30w_forming", r["sma30w"])
+    if r.get("entry_block"):
+        return "invalid", r["entry_block"]
+    if r.get("action") == "NO-BUY":
+        return "invalid", r["reason"]
+    line = r["sma30w"]
     if r["stage"] != 2:
         return "invalid", f"No longer valid: now {STAGE_NAMES.get(r['stage'], '?')}"
     if r["close"] < line:
@@ -199,7 +210,7 @@ def entry_status(r, ext_max):
         return "hold", (f"ON HOLD: this week's preview has turned {prov}. Re-check after Friday's "
                         f"close (needs a close above ₹{line:,.2f})")
     ext = (r["close"] / line - 1) * 100
-    if ext > ext_max:
+    if r["close"] > entry_limit(line, ext_max):
         return "missed", f"Missed the entry: now {ext:+.1f}% above the line. Wait for a pullback (ADD)"
     return "valid", f"Still valid: {ext:+.1f}% above the line, inside the buy zone"
 
@@ -210,13 +221,31 @@ def entry_levels(r, c, ext_max):
     bs = r.get("base_stop")
     if pd.notna(bs) and bs < r["close"] and bs > stop:
         stop = float(bs)
-    if not stop or stop >= r["close"]:
+    if pd.isna(stop) or stop <= 0 or stop >= r["close"]:
         stop = r["close"] * 0.9
     stop = min(stop, r["close"] * (1 - c["min_stop_pct"] / 100))   # not inside daily noise
-    risk = (r["close"] - stop) / r["close"]
-    qty = int(c["risk_per_trade_inr"] // (r["close"] - stop)) if r["close"] > stop else 0
-    qty = min(qty, int(c["max_position_inr"] // r["close"])) if r["close"] > 0 else qty
-    return r["sma30w"] * (1 + ext_max / 100), stop, risk, qty
+    limit = entry_limit(r["sma30w"], ext_max)
+    price = Decimal(str(limit))
+    stop = Decimal(str(stop)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    if not 0 < stop < price:
+        raise ValueError("Invalid entry or stop")
+    distance = price - stop
+    qty = min(int(Decimal(str(c["risk_per_trade_inr"])) // distance),
+              int(Decimal(str(c["max_position_inr"])) // price))
+    return limit, float(stop), float(distance / price), max(0, qty)
+
+
+def candidate_checks(r, sector, quality, verdict, regime, volume, extension):
+    """None means unknown. Only positive evidence earns a point."""
+    return [
+        ("RS>0", r["rs"] > 0 if pd.notna(r["rs"]) else None),
+        (f"Vol≥{volume:g}x", r["vol_x"] >= volume if pd.notna(r["vol_x"]) else None),
+        (f"≤{extension:g}% above line", r["close"] <= entry_limit(r["sma30w"], extension)),
+        ("Sector strong", sector in ("LEADING", "EMERGING") if sector else None),
+        ("Quality not weak", quality != "WEAK" if quality in ("OK", "STRONG", "WEAK") else None),
+        ("Results not weak", verdict != "WEAK" if verdict in ("STRONG", "MIXED", "WEAK") else None),
+        ("Market up", regime["stage"] == 2 if regime and regime.get("stage") else None),
+    ]
 
 
 def build_action_plan(g, wb, ticker_data, results, regime):
@@ -296,7 +325,7 @@ def build_action_plan(g, wb, ticker_data, results, regime):
             _put(ws, row, 6, stop, "#,##0.00")
             _put(ws, row, 7, risk, "0.0%", fill=BAD if risk > 0.15 else None)
             _put(ws, row, 8, qty or None, "0")
-            _put(ws, row, 9, qty * r["close"] if qty else None, "#,##0")
+            _put(ws, row, 9, qty * up_to if qty else None, "#,##0")
             _put(ws, row, 10, len((x.get("hist") or {}).get("vib", [])) or None, "0")
             q = g._quality(x["t"])[0]
             _put(ws, row, 11, q or None, fill={"WEAK": BAD, "STRONG": GOOD}.get(q))
@@ -390,7 +419,7 @@ def build_action_plan(g, wb, ticker_data, results, regime):
             stop = r["trail_stop"]
             bp = pd.to_numeric(h.get("buy_price"), errors="coerce")
             qty = pd.to_numeric(h.get("qty"), errors="coerce")
-            fill = BAD if act == "SELL" else (WARN if act in ("TIGHTEN", "WARN", "STALE")
+            fill = BAD if act == "SELL" else (WARN if act in ("TIGHTEN", "WARN", "STALE", "CHECK-DATE")
                                               else (GOOD if act == "ADD" else OKAY))
             _put(ws, row, 2, f"{act} — {_DO.get(act, '')}", fill=fill, bold=True, wrap=True)
             _put(ws, row, 3, stop, "#,##0.00")
@@ -418,69 +447,60 @@ def build_action_plan(g, wb, ticker_data, results, regime):
 
     # ── 2. New buy candidates ──
     row = _section(ws, row, f"2. NEW BUY CANDIDATES — this week's BUY/ADD triggers, best first "
-                            f"(Qty = shares for a ₹{c['risk_per_trade_inr']:,} loss if the stop is hit)")
+                            f"(Qty at buy limit, target ₹{c['risk_per_trade_inr']:,} loss if the stop is hit)")
     cands = []
-    mkt_ok = bool(regime) and regime["stage"] == 2
     min_adv = sa.get("min_adv_crore", 3)
     block_weak = bool((g.config.get("fundamentals") or {}).get("block_weak"))
     on_hold = []           # last week's BUY/ADD that has slipped back below the line this week
     for t, r in results.items():
         if r["action"] not in ("BUY", "ADD") or t in stale or t in holdings:
             continue
-        if pd.notna(r.get("adv_cr")) and r["adv_cr"] < min_adv:
+        if pd.isna(r.get("adv_cr")) or r["adv_cr"] < min_adv:
             continue                                   # too illiquid (same filter as Signals)
         q = g._quality(t)[0]
         if block_weak and q == "WEAK":
             continue
-        if entry_status(r, ext_max)[0] in ("hold", "invalid"):
+        if entry_status(r, ext_max)[0] != "valid":
             on_hold.append(t)
             continue
         m = qr.get(t)
-        checks = [
-            ("RS>0", pd.notna(r["rs"]) and r["rs"] > 0),
-            (f"Vol≥{vol_x:g}x", pd.notna(r["vol_x"]) and r["vol_x"] >= vol_x),
-            (f"≤{ext_max:g}% above line", pd.notna(r["price_vs_sma_pct"]) and r["price_vs_sma_pct"] <= ext_max),
-            ("Sector strong", sec_sig.get(sector_of(t)) in ("LEADING", "EMERGING")),
-            ("Quality not weak", q not in ("WEAK",)),
-            ("Results not weak", not (m and m["verdict"] == "WEAK")),
-            ("Market up", mkt_ok),
-        ]
-        stop = entry_levels(r, c, ext_max)[1]
-        cands.append((sum(ok for _, ok in checks), r["rs"] if pd.notna(r["rs"]) else -9, t, r, checks, stop, q, m))
+        checks = candidate_checks(r, sec_sig.get(sector_of(t)), q, (m or {}).get("verdict"),
+                                  regime, vol_x, ext_max)
+        passed = sum(1 for _, ok in checks if ok)
+        cands.append((passed, r["rs"] if pd.notna(r["rs"]) else -9, t, r, checks, q, m))
     cands.sort(key=lambda x: (-x[0], -x[1]))
     if not cands:
-        ws.cell(row=row, column=1, value="No BUY/ADD triggers this week. That's normal; the method waits "
+        ws.cell(row=row, column=1, value="No eligible new entries right now. That's normal; the method waits "
                                          "for set-ups. See section 3.").font = _IT
         row += 2
     else:
-        row = _header(ws, row, ["STOCK", "Sector", "Action", "Checks (of 7)", "Failed checks",
+        row = _header(ws, row, ["STOCK", "Sector", "Action", "Checks (of 7)", "Failed or unknown",
                                 "Buy up to ₹", "Stop ₹", "Risk %", "Qty", "Position ₹", "Latest result",
                                 "Quality", f"RS {bname} %"])
-        for n_ok, _, t, r, checks, stop, q, m in cands[:c["max_rows"]]:
+        for n_ok, _, t, r, checks, q, m in cands[:c["max_rows"]]:
+            up_to, stop, risk, qty = entry_levels(r, c, ext_max)
             _put(ws, row, 1, t, bold=True)
             _put(ws, row, 2, sector_of(t) + (f" ({sec_sig[sector_of(t)]})" if sector_of(t) in sec_sig else ""),
                  wrap=True)
             is_vib = any(x["t"] == t for x in (getattr(g, "_vib", None) or []))
             _put(ws, row, 3, ("★ " if is_vib else "") + r["action"], fill=GOOD, bold=True)
             _put(ws, row, 4, n_ok, "0", fill=GOOD if n_ok >= 6 else (WARN if n_ok >= 4 else BAD), bold=True)
-            failed = ", ".join(name for name, ok in checks if not ok) or "none"
+            failed = ", ".join(name + (" (unknown)" if ok is None else "")
+                               for name, ok in checks if not ok) or "none"
             _put(ws, row, 5, failed, wrap=True)
-            _put(ws, row, 6, r["sma30w"] * (1 + ext_max / 100), "#,##0.00")
+            _put(ws, row, 6, up_to, "#,##0.00")
             _put(ws, row, 7, stop, "#,##0.00")
-            risk = (r["close"] - stop) / r["close"]
             _put(ws, row, 8, risk, "0.0%", fill=BAD if risk > 0.15 else None)
-            qty = int(c["risk_per_trade_inr"] // (r["close"] - stop)) if r["close"] > stop else 0
-            qty = min(qty, int(c["max_position_inr"] // r["close"])) if r["close"] > 0 else qty
             _put(ws, row, 9, qty or None, "0")
-            _put(ws, row, 10, qty * r["close"] if qty else None, "#,##0")
+            _put(ws, row, 10, qty * up_to if qty else None, "#,##0")
             _put(ws, row, 11, g._qr_line(m) if m else None, wrap=True)
             _put(ws, row, 12, q or None, fill={"WEAK": BAD, "STRONG": GOOD}.get(q))
             _put(ws, row, 13, r["rs"], "+0.0%;-0.0%")
             row += 1
         ws.cell(row=row, column=1, value=(
-            "How to use: prefer 6–7 checks. 'Buy up to' = 30-week line + "
+            "Unknown checks earn no points. 'Buy up to' = 30-week line + "
             f"{ext_max:g}%: don't chase above it. Place the stop as soon as you buy. "
-            f"Qty sizes the trade so that hitting the stop loses about ₹{c['risk_per_trade_inr']:,}, capped at "
+            f"Qty and risk assume the buy limit. Gaps and costs can exceed ₹{c['risk_per_trade_inr']:,}. Position cap "
             f"₹{c['max_position_inr']:,} per position; stops are at least {c['min_stop_pct']:g}% below the price. "
             "Change these in config.json → action_plan.")).font = _IT
         row += 2
@@ -490,17 +510,18 @@ def build_action_plan(g, wb, ticker_data, results, regime):
     watch = []
     for t in on_hold:
         r = results[t]
-        lvl = r.get("sma30w_forming", r["sma30w"])
         watch.append((0, -(r["rs"] if pd.notna(r["rs"]) else 0), t, r,
-                      f"Last week's {r['action']}: " + entry_status(r, ext_max)[1]))
+                      f"Weekly {r['action']}: " + entry_status(r, ext_max)[1]))
     for t, r in results.items():
         if t in stale or t in holdings or r["action"] in ("BUY", "ADD"):
             continue
         if not (pd.notna(r["rs"]) and r["rs"] > 0):
             continue
-        if pd.notna(r.get("adv_cr")) and r["adv_cr"] < min_adv:
+        if pd.isna(r.get("adv_cr")) or r["adv_cr"] < min_adv:
             continue
         lvl = r.get("sma30w_forming", r["sma30w"])
+        if r.get("entry_block"):
+            continue
         if r.get("provisional") in ("BUY", "ADD"):
             watch.append((1, -r["rs"], t, r, f"Provisional {r['provisional']}: confirmed only if Friday "
                                               f"closes above ₹{lvl:,.2f}"))
@@ -519,7 +540,7 @@ def build_action_plan(g, wb, ticker_data, results, regime):
             _put(ws, row, 2, sector_of(t), wrap=True)
             _put(ws, row, 3, what, wrap=True)
             _put(ws, row, 4, r["close"], "#,##0.00")
-            _put(ws, row, 5, r.get("sma30w_forming", r["sma30w"]), "#,##0.00")
+            _put(ws, row, 5, r["sma30w"] if t in on_hold else r.get("sma30w_forming", r["sma30w"]), "#,##0.00")
             _put(ws, row, 6, r["rs"], "+0.0%;-0.0%")
             q = g._quality(t)[0]
             _put(ws, row, 7, q or None, fill={"WEAK": BAD, "STRONG": GOOD}.get(q))
@@ -644,7 +665,7 @@ GUIDE = [
                          "study. Grey rows lag the market."),
     ("Results", "Latest quarterly result per company vs last year (YoY) and last quarter (QoQ). "
                 "STRONG = revenue ≥10% and profit ≥20% YoY; WEAK = loss or profit down ≥20%."),
-    ("Shortlist / Turnaround", "Older ranked lists (they use an older daily stage). Cross-check on Signals."),
+    ("Shortlist / Turnaround", "Ranked research lists using the same completed weekly stage as Signals when enabled."),
     ("Report", "Every indicator for every stock, plus 60 days of delivery colours."),
     ("Daily Bands / Sector Analysis", "Market-wide and sector delivery-colour counts (older views)."),
     ("PEAD", "Stocks still drifting after a strong reaction to results."),

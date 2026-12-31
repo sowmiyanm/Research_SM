@@ -333,8 +333,8 @@ class NSEDataFetcher:
                     # Merge delivery data with bhav copy
                     bhav_df = bhav_df.merge(delivery_df, on='SYMBOL', how='left')
                 else:
-                    # No delivery data available, set to 0
-                    bhav_df['DELIV_QTY'] = 0
+                    # Missing delivery is unknown, not a measured zero.
+                    bhav_df['DELIV_QTY'] = float('nan')
 
             # The file's OWN trade date must match the date we asked for. On some
             # holidays NSE answers the URL with the previous session's file; stamping
@@ -376,11 +376,8 @@ class NSEDataFetcher:
             result_df = bhav_df[list(available_cols.keys())].copy()
             result_df.columns = list(available_cols.values())
 
-            # Fill missing DELIV_QTY with 0
             if 'DELIV_QTY' not in result_df.columns:
-                result_df['DELIV_QTY'] = 0
-            else:
-                result_df['DELIV_QTY'] = result_df['DELIV_QTY'].fillna(0)
+                result_df['DELIV_QTY'] = float('nan')
 
             logger.debug(f"✓ Fetched {len(result_df)} stocks for {date.date()}")
             return result_df
@@ -845,7 +842,8 @@ class NSEDataFetcher:
             except Exception as e:
                 logger.warning(f"Index cache unreadable ({e}) — rebuilding")
 
-        have = set(pd.to_datetime(cached['date']).dt.normalize()) if len(cached) else set()
+        matched = cached[cached['index'].astype(str).str.lower() == index_name.lower()]
+        have = set(pd.to_datetime(matched['date']).dt.normalize())
         want = [d for d in self._get_trading_dates(from_date, to_date) if pd.Timestamp(d) not in have]
         if want:
             logger.info(f"Index history: fetching {len(want)} day(s) of ind_close_all")

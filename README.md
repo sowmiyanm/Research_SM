@@ -19,6 +19,7 @@
 > | One-time setup | double-click `setup.bat` | `bash setup.sh` |
 > | First data download | `run.bat monthly`, then `run.bat results` | `bash run.sh monthly`, then `bash run.sh results` |
 > | **Every weekday evening** | `run.bat` | `bash run.sh` |
+> | [Offline backtest](docs/BACKTEST.md) | `run.bat backtest` | `bash run.sh backtest` |
 > | Health check | `run.bat doctor` | `bash run.sh doctor` |
 >
 > Then open the newest `Delivery_Report_YYYY-MM-DD.xlsx` and start with the **Action Plan**
@@ -117,8 +118,8 @@ Stage 1 (base)
 > **Stage 1 vs Stage 3 look identical on one day.** Both have a flat line. The difference is
 > what came *before*: a flat line after a fall is a base (Stage 1), and a flat line after a
 > rise is a top (Stage 3). The **Signals** sheet remembers the history to tell them apart.
-> The older Report/Shortlist "STAGE" column does not, so trust the Signals sheet's stage
-> (see [Honest limits](#9-honest-limits--read-this-once)).
+> Report, Shortlist and Turnaround share that stage when weekly analysis is enabled.
+> The separately labelled Legacy Stage remains available for comparison.
 
 ### Idea 3 — Relative Strength (RS) vs the Nifty 500 — **our core rule**
 
@@ -216,9 +217,11 @@ Everything you need to act on, summarised from the other sheets:
   6. latest results not WEAK
   7. market in an uptrend
 
-  "Failed checks" names the ones it missed. Each row also shows the **buy-up-to price**
+  "Failed or unknown" identifies missing and failed checks. Unknown values earn no points.
+  Only signals still inside the entry zone appear here. Each row shows the **buy-up-to price**
   (don't chase above it), the **stop**, the **risk %**, and a **quantity** sized so that hitting
-  the stop loses about ₹10,000 (max ₹2 lakh per position). Set your own numbers in
+  the stop from the displayed buy limit risks up to ₹10,000 before costs and slippage
+  (max ₹2 lakh per position). A gap through the stop can exceed this. Set your own numbers in
   `config.json` → `action_plan`.
 - **3. Watch this week:** last week's BUY/ADDs that have slipped back below the line this week
   ("ON HOLD": buy only if Friday closes above the price shown), stocks showing a provisional
@@ -508,8 +511,8 @@ fresh breakout above the 30-week line this week, especially on volume.
 | **Base Wks** | How long it rested before the breakout. Longer = usually stronger |
 | **Why** | Short tags: `Cross↑Vol`, `RS12%`, `Dlv58%`, `AtPivot`, `Ext18%` (extended), `Risk17%`, `CA-adj` (prices adjusted for a split/bonus) |
 
-> Note: the Shortlist still uses the older daily stage label. Cross-check the stock on the
-> Signals sheet before acting.
+> The Shortlist uses the completed weekly stage when enabled. Its rank still includes
+> separate weighted-average and delivery indicators.
 
 ---
 
@@ -537,7 +540,7 @@ by quality. Use it to dig into a single stock. Main groups:
 
 | Group | Columns | What to look for |
 |---|---|---|
-| **Trend** | STAGE, Wks Above/Below, Price vs WMA, 30WMA Slope, Cross↑, Vol Conf, Vol Ratio | Uses an older *weighted* daily calculation; the Signals sheet's weekly view is more reliable |
+| **Trend** | STAGE, Wks Above/Below, Price vs WMA, 30WMA Slope, Cross↑, Vol Conf, Vol Ratio | STAGE matches Signals when enabled. The remaining WMA fields are separate weighted indicators. |
 | **Position** | 52W High %, 52W Low %, Near 52WH (gold = within 5% of high) | Near highs + uptrend = strength |
 | **RS** | **RS vs Nifty 500**, RS Trend | Same RS as the Signals sheet |
 | **RSI (14)** | 0–100 momentum gauge | Above 70 = "overbought" (normal in strong uptrends), below 30 = "oversold" |
@@ -689,7 +692,7 @@ The Action Plan summarises the other sheets. When you want more detail:
 - **Signals:** filter Action = BUY/ADD to see every trigger. Prefer "volume ≥2x", 0–8% above the
   line, a LEADING/EMERGING sector and results/Quality not WEAK.
 - **Sector 52W Highs / Compounders:** watch-lists of strong names waiting for a trigger.
-- **Shortlist / Turnaround:** older lists; cross-check the stage on Signals before acting.
+- **Shortlist / Turnaround** rank candidates. Use the Action Plan for current eligibility.
 - **Log every decision** (date, stock, price, action, reason) so you can judge the system later.
 
 ### 6.2 How often to run, and how fresh each part is
@@ -740,10 +743,10 @@ BUY that has already run up. The program handles this for you:
      - **Missed the entry** (yellow): it has run more than 8% above the line, so wait for a
        pullback or ADD signal instead of chasing.
      - **No longer valid** (grey): the trend has failed since.
-2. **Missed SELLs stay SELLs.** If a SELL fired on one of your holdings within the last 8 weeks
-   and the stock is still in Stage 3 or 4, the Holdings sheet and the Action Plan keep showing
-   **SELL** with "SELL fired week of … (missed?)", instead of the softer TIGHTEN. If you bought
-   the stock *after* that SELL (`buy_date` in holdings.csv), it isn't flagged.
+2. **Missed SELLs depend on purchase date.** A recent SELL can carry forward for up to
+   eight weeks while the stock stays in Stage 3 or 4 if you owned it then. If the purchase
+   date is missing, CHECK-DATE asks you to verify it. A current SELL, Stage 4 or a stop
+   breach still takes priority.
 
 **What to do after a gap:**
 
@@ -857,7 +860,7 @@ in. Go to Sector 52W Highs and look at this sector's non-grey names.
 - **Chasing.** A stock 20–30% above its line can drop 15% and still be "in an uptrend". Wait for BUY-EXT names to pull back.
 - **Ignoring the market banner.** Most stocks fall when the market is in Stage 4, however good they look.
 - **Buying in Stage 1 "because it's cheap".** Bases can last a year or more. Wait for Stage 2.
-- **Treating the Legacy Stage / Report STAGE column as truth.** Use the Signals sheet stage.
+- **Confusing Legacy Stage with the weekly stage.** The legacy value is for comparison only.
 - **Ignoring stale data.** Grey "As Of" or STALE means the price is old.
 - **Trading illiquid names.** ADV below ~3 cr means you may not get out at the price you expect.
 - **Not setting the exit in advance.** Decide the stop before buying.
@@ -870,10 +873,10 @@ in. Go to Sector 52W Highs and look at this sector's non-grey names.
    BUY triggers did **not** beat the market, and SELL triggers were followed by gains. Every
    signal type lost in 2025 and gained in 2026, which means the market cycle dominated and the
    sample is too short to judge. Before relying on the triggers with real money, the system
-   should be tested on 5+ years of data (see `docs/REVIEWS.md` §3).
-2. **The older sheets use older logic.** Shortlist, Turnaround and Report still use a daily,
-   weighted-average stage that often confuses bases with tops and can fire on unfinished
-   weeks. RS is now consistent everywhere; stage is not yet.
+   needs tests on historical membership and independent periods. See [Backtesting](docs/BACKTEST.md).
+2. **Rank and eligibility differ.** The weekly stage is shared by default. A strong rank
+   alone does not imply a new entry. A completed BUY can move to the watch list when
+   the current price leaves the zone. See [backtest assumptions](docs/BACKTEST.md).
 3. **Splits, bonuses, rights, demergers** are corrected from NSE's own corporate-actions file
    that you download monthly ([§10](#corporate-actions-splits-bonuses-rights-demergers)). After
    the file's end date, a new split shows as an unexplained big move and the stock is kept off
@@ -930,7 +933,7 @@ other data files, run this from the `Research_SM` folder:
 
 It opens a read-only page at `http://127.0.0.1:8766/` with worksheet tabs, global search,
 column filtering, sorting, pagination, and a selectable row for column labels. Use
-**Reload report** after generating a new workbook. The viewer only binds to localhost and
+**Reload report** to refresh the visible sheet. Switching tabs also detects a newer workbook. The viewer only binds to localhost and
 reads the report; press Ctrl+C in the terminal to stop it.
 
 Also do the one-time [Kite fundamentals export](#fundamentals--quality-label), download the
@@ -960,7 +963,7 @@ To see which read-only account APIs your app can access, run:
 ```
 
 It checks profile, holdings, positions, today's orders and trades, GTT triggers, auctions,
-and margins. It prints availability and record counts only—not holdings, balances, or
+and margins. An expired session or failed endpoint makes the check exit unsuccessfully. It prints availability and record counts only—not holdings, balances, or
 order details, and writes no output files. Historical candles and live quotes are not
 checked because they require the Connect tier.
 
@@ -1011,6 +1014,8 @@ EMCURE,1638.00,127,
 
 - One stock per line, using the **NSE symbol** (e.g. `GVT&D`, `MANGLMCEM`).
 - `buy_price` = your average cost (from Kite → Holdings → Avg. cost). `qty` and `buy_date` are optional.
+  Use YYYY-MM-DD for the date. A missing date produces CHECK-DATE when an earlier
+  SELL might predate the position. Current exits and breached weekly stops remain active.
 - Lines starting with `#` are ignored. Delete the file to hide the Holdings sheet.
 - Update it whenever you buy or sell. **Delete the line when you sell the whole position**
   (a held stock is kept out of the new-buy lists). Keep one line per stock.

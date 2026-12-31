@@ -35,6 +35,7 @@ rarely cheap):
 """
 
 import glob
+import re
 import logging
 import os
 from datetime import datetime
@@ -77,11 +78,22 @@ def _cfg(config):
     return c
 
 
+def export_date(path):
+    """A checkout changes mtime. Prefer the date in a dated export filename."""
+    match = re.search(r'(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)', os.path.basename(path))
+    if match:
+        try:
+            return datetime.strptime(match.group(), '%Y-%m-%d')
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(os.path.getmtime(path))
+
+
 def latest_file(config=None):
     c = _cfg(config)
     d = c['drop_dir'] if os.path.isabs(c['drop_dir']) else os.path.join(HERE, c['drop_dir'])
     files = glob.glob(os.path.join(d, '*.csv'))
-    return max(files, key=os.path.getmtime) if files else None
+    return max(files, key=lambda p: (export_date(p).date(), os.path.getmtime(p), p)) if files else None
 
 
 def load(config=None):
@@ -145,7 +157,7 @@ def load(config=None):
         if theirs.upper() in out:
             out[ours.upper()] = out[theirs.upper()]
 
-    as_of = datetime.fromtimestamp(os.path.getmtime(path))
+    as_of = export_date(path)
     meta.update(file=os.path.basename(path), as_of=as_of, n=len(out),
                 stale=(datetime.now() - as_of).days > c['stale_days'])
     logger.info(f"Fundamentals: {len(out)} symbols from {meta['file']} (as of {as_of:%d-%b-%Y})"

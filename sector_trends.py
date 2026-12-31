@@ -169,7 +169,7 @@ def compute(ticker_data, results, benchmark_df, metadata, config, stale=(), stri
         per_stock.append({
             'ticker': t, 'sector': sector, 'flags': f, 'rets': rets, 'adv': adv,
             'stage2': r.get('stage') == 2, 'rs': r.get('rs', np.nan),
-            'action': r.get('action', ''), 'has_vc': bool(r), 'vc_stage': r.get('stage', 0),
+            'blocked': bool(r.get('entry_block')), 'action': r.get('action', ''), 'has_vc': bool(r), 'vc_stage': r.get('stage', 0),
             'hq_n': int(f.loc[cal[-ad:], 'hq_accum'].sum()),
             'hq5_n': int(f.loc[cal[-5:], 'hq_accum'].sum()),
             'dl10': last.get('deliv_avg_10d', np.nan), 'dl30': last.get('deliv_avg_30d', np.nan),
@@ -275,7 +275,7 @@ def compute(ticker_data, results, benchmark_df, metadata, config, stale=(), stri
             'close': f.at[T, 'close'], 'hi52': f.at[T, 'hi52'],
             'off_high': (f.at[T, 'close'] / f.at[T, 'hi52'] - 1) * 100 if pd.notna(f.at[T, 'hi52']) else np.nan,
             'last_new_high': last_hi,
-            'n_new_high_20d': int(f.loc[cal[-20:], 'new_high'].sum()),
+            'blocked': s['blocked'], 'n_new_high_20d': int(f.loc[cal[-20:], 'new_high'].sum()),
             'ret1m': s['rets']['1M'], 'rs': s['rs'], 'action': s['action'], 'adv': s['adv'],
             'hq_n': s['hq_n'],
         })
@@ -298,7 +298,7 @@ def compute(ticker_data, results, benchmark_df, metadata, config, stale=(), stri
             'off_high': (f.at[T, 'close'] / f.at[T, 'hi52'] - 1) * 100 if pd.notna(f.at[T, 'hi52']) else np.nan,
             'ret1m': s['rets']['1M'], 'rs': s['rs'], 'action': s['action'], 'adv': s['adv'],
             'vc_stage': s['vc_stage'],
-            'playable': (pd.notna(s['rs']) and s['rs'] > 0) or not strict_rs,
+            'playable': not s['blocked'] and ((pd.notna(s['rs']) and s['rs'] > 0) or not strict_rs),
         })
     acc_df = pd.DataFrame(acc)
     if not acc_df.empty:
@@ -466,7 +466,7 @@ def build_sheets(wb, ticker_data, results, benchmark_df, metadata, config, stale
                     r['rs'] if pd.notna(r['rs']) else None, r['action'], r['adv']]
             fmts = [None, None, None, '0.00', '0.00', '+0.0%;-0.0%', None, '0', '+0.0%;-0.0%',
                     '+0.0%;-0.0%', None, '0.0']
-            playable = (pd.notna(r['rs']) and r['rs'] > 0) or not strict_rs
+            playable = not r['blocked'] and ((pd.notna(r['rs']) and r['rs'] > 0) or not strict_rs)
             for j, (v, f) in enumerate(zip(vals, fmts), 1):
                 if isinstance(v, (float, np.floating)) and not np.isfinite(v):
                     v = None

@@ -18,30 +18,39 @@ Older reviews (1–9, Aug–Nov 2026) are in `docs/history/` and describe the pr
 
 ---
 
+## Update on 31 December 2026
+
+The weekly stage now feeds the ranked sheets by default. See the [offline backtest](BACKTEST.md)
+for the new replay, its assumptions and the data needed to repeat it. The earlier event
+study below predates the fixes. Keep it for historical context.
+
 ## 1. Open items
 
 ### Main open item
 
-**The signals are not yet proven over a long history.** About 70 weeks of signal history exist after warm-up, and that is one market cycle. In the event study (§3) every trigger moved with the market regime. Paper-trade first (README §6.4). Before trusting the triggers with real money, backfill 5+ years of bhav copies and re-run the study across several corrections (2018, 2020, 2022).
+**The strategy still needs independent validation.** The original study in §3 had about
+70 weeks after warm-up. The longer replay uses a sample of current tickers, which can omit
+failed and delisted companies. Test on historical membership and a separate period before
+drawing conclusions. See [Backtest](BACKTEST.md) and README §6.4.
 
 ### Known limits (accepted, with workaround)
 
 | # | Item | Workaround / note |
 |---|---|---|
-| 1 | Shortlist, Turnaround and Report still use the old daily stage (it confuses bases with tops). RS is the same everywhere; stage is not | Use **Signals** for stage and triggers |
+| 1 | Resolved for weekly stage analysis. Weighted indicators still contribute to the research rankings. | Read the weekly stage separately from the ranking. |
 | 2 | Legacy per-stock calculations take ~15–20 CPU-minutes per run (row-by-row Python) | Acceptable for an evening run; vectorising would cut it ~10× |
 | 3 | Pickles saved by pandas 3 can't be read by pandas 2 / Python 3.10 | Use Python 3.11+; otherwise it falls back to the slower Excel copies |
 | 4 | A delisted or never-cached symbol in `tickers.txt` is re-downloaded every run | Remove dead symbols (`doctor.py` lists them) |
 | 5 | Corporate actions are only as current as the NSE file in `corporate_actions/`. After its end date a new split shows as an unexplained move (kept off buy lists). Demergers have no ratio in NSE's list: the ex-date fall is used. Renamed symbols (HEG → HEGAM) aren't matched | Refresh the file monthly (`doctor` warns at 35 days); `manual.csv` or `corp_action_overrides` for gaps |
 | 6 | `Result Date` is the latest filing time (a revision can move it later) | — |
 | 7 | Sector breadth counts only stocks with a full year of history each day | Small nudges in the 20-day change |
-| 8 | With `rs_timeframe: "D"` (not the default), Last Trigger uses weekly RS while Action uses daily RS | Keep the default `"W"` |
+| 8 | Resolved. Daily mode freezes Last Trigger and Action at the completed close. | The offline replay requires weekly RS. |
 | 9 | A loss that narrows sharply is still WEAK (no "loss narrowing" verdict) | — |
 | 10 | Stocks with less than ~34 weeks of history get no stage, stop or signal | — |
 | 11 | A filing tagged as a >100-day period that grows ≥50% QoQ could be read as year-to-date | Very unlikely; not changed |
 | 12 | Diwali Muhurat sessions are dropped (listed as holidays) | Policy: one thin hour distorts volume averages and weekly bars |
 | 13 | Some stocks have multi-week holes (e.g. moved to the BE/trade-to-trade series, which isn't downloaded). A big move across the hole is treated as real | — |
-| 14 | `block_weak` isn't applied to the ★ list / watch list (it is off by default) | — |
+| 14 | Resolved. The optional weak-grade block covers the featured entries and watch list. | Off by default. |
 
 ### Small engineering items still open
 

@@ -11,10 +11,11 @@ import webbrowser
 from datetime import date, datetime, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from zipfile import BadZipFile
 from urllib.parse import parse_qs, urlparse
 
 from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import coordinate_to_tuple
 from openpyxl.utils.cell import range_boundaries
 
 
@@ -65,8 +66,10 @@ def header_metadata(worksheet):
         candidates[filter_row] = (100000, 100000)
 
     freeze = worksheet.freeze_panes
-    if freeze and hasattr(freeze, "row") and freeze.row > 1:
-        candidates.setdefault(freeze.row - 1, (0, 0))
+    if freeze:
+        freeze_row = coordinate_to_tuple(freeze)[0] if isinstance(freeze, str) else freeze.row
+        if freeze_row > 1:
+            candidates.setdefault(freeze_row - 1, (0, 0))
 
     styled_rows = []
     dense_rows = []
@@ -130,7 +133,9 @@ def sheet_summary(worksheet):
 
 def sheet_payload(worksheet):
     header_row, header_candidates = header_metadata(worksheet)
-    formats = ["General"] * worksheet.max_column
+    # Store an explicit format for each numeric cell. Different sections of
+    # Action Plan reuse a column for e.g. risk, stop price and quantity.
+    formats = ["General"] * worksheet.max_column  # legacy API supplies column count
     rows = []
     for row_number, cells in enumerate(
         worksheet.iter_rows(
@@ -143,15 +148,25 @@ def sheet_payload(worksheet):
         values = [json_value(cell.value) for cell in cells]
         if not any(value is not None and value != "" for value in values):
             continue
-        for column, cell in enumerate(cells):
-            if formats[column] == "General" and cell.number_format != "General":
-                formats[column] = cell.number_format
-        rows.append({"excelRow": row_number, "values": values})
+        numeric_formats = {i: cell.number_format for i, cell in enumerate(cells)
+                           if isinstance(values[i], (int, float)) and cell.number_format != "General"}
+        rows.append({"excelRow": row_number, "values": values, "formats": numeric_formats})
 
     return {
         **sheet_summary(worksheet),
         "columnFormats": formats,
         "data": rows,
+    }
+
+
+def report_metadata(path):
+    # Read the signature of the loaded workbook under the lock. The file
+    # might already have been replaced on disk since it was opened.
+    _, modified, size = WORKBOOK_CACHE["signature"]
+    return {
+        "report": path.name,
+        "version": f"{path.name}/{modified}/{size}",
+        "modified": datetime.fromtimestamp(modified / 1e9).astimezone().isoformat(timespec="minutes"),
     }
 
 
@@ -205,28 +220,24 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
         try:
             with WORKBOOK_LOCK:
                 path, workbook = get_workbook()
-                stat = path.stat()
                 payload = {
-                    "report": path.name,
-                    "modified": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(
-                        timespec="minutes"
-                    ),
+                    **report_metadata(path),
                     "sheets": [sheet_summary(ws) for ws in workbook.worksheets],
                 }
             send_json(self, 200, payload)
-        except (FileNotFoundError, OSError, ValueError) as exc:
+        except (OSError, ValueError, BadZipFile) as exc:
             send_json(self, 404, {"error": str(exc)})
 
     def serve_sheet(self, name):
         try:
             with WORKBOOK_LOCK:
-                _path, workbook = get_workbook()
+                path, workbook = get_workbook()
                 if name not in workbook.sheetnames:
                     send_json(self, 404, {"error": "Worksheet not found in the latest report."})
                     return
-                payload = sheet_payload(workbook[name])
+                payload = {**report_metadata(path), **sheet_payload(workbook[name])}
             send_json(self, 200, payload)
-        except (FileNotFoundError, OSError, ValueError) as exc:
+        except (OSError, ValueError, BadZipFile) as exc:
             send_json(self, 404, {"error": str(exc)})
 
     def log_message(self, format_string, *args):
@@ -244,7 +255,7 @@ def main():
 
     try:
         report, _workbook = get_workbook()
-    except (FileNotFoundError, OSError, ValueError) as exc:
+    except (OSError, ValueError, BadZipFile) as exc:
         raise SystemExit(f"Cannot start report viewer: {exc}") from exc
 
     address = ("127.0.0.1", args.port)

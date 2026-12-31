@@ -54,18 +54,20 @@ def check_endpoint(api_key, access_token, label, endpoint, shape):
         print(f"{label}: unexpected response (HTTP {response.status_code})")
         return False
 
-    if response.status_code == 401:
-        print(f"{label}: session rejected (HTTP 401; run kite_login.py again)")
+    if response.status_code == 401 or (
+        isinstance(payload, dict) and payload.get("error_type") == "TokenException"
+    ):
+        print(f"{label}: session rejected (HTTP {response.status_code}; run kite_login.py again)")
         return False
     if response.status_code == 403:
         print(f"{label}: unavailable to this app/account (HTTP 403)")
-        return True
+        return False
     if response.status_code != 200 or not isinstance(payload, dict):
         print(f"{label}: API error (HTTP {response.status_code})")
         return False
     if payload.get("status") != "success":
         print(f"{label}: API reported an error (HTTP {response.status_code})")
-        return True
+        return False
 
     summary = summarize_data(payload.get("data"), shape)
     if summary is None:

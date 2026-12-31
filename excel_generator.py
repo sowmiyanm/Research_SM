@@ -174,14 +174,29 @@ class ExcelReportGenerator:
             if sa['replace_legacy_rs']:
                 ticker_data_dict = apply_rs_to_frames(ticker_data_dict, results, self.config)
 
-            # The weekly VC stage on each frame's last row, so PEAD filters on the same
-            # stage as Signals (not the legacy daily one).
-            from stage_analysis import STAGE_NAMES
-            for t, r in results.items():
-                df = ticker_data_dict.get(t)
-                if df is not None and not df.empty:
-                    df.at[df.index[-1], 'vc_stage'] = (STAGE_NAMES.get(r['stage'], 'N/A')
-                                                       + (' (Pullback)' if r.get('stage_tag') == 'Pullback' else ''))
+            # Set the decision once before any sheet reads it. Keep a separate
+            # comparison column for the legacy model and no fallback on short histories.
+            from stage_analysis import STAGE_NAMES, block_entries
+            if not sa['replace_legacy_rs']:
+                ticker_data_dict = {t: df.copy() if df is not None else None
+                                    for t, df in ticker_data_dict.items()}
+            for t, df in ticker_data_dict.items():
+                if df is None or df.empty:
+                    continue
+                r = results.get(t)
+                if r and (self.config.get('fundamentals') or {}).get('block_weak'):
+                    grade, line, _ = self._quality(t)
+                    if grade == 'WEAK':
+                        block_entries(r, f"Weak fundamentals ({line}) — blocked by fundamentals.block_weak")
+                last = df.index[-1]
+                label = STAGE_NAMES.get(r['stage'], 'N/A') if r else 'N/A'
+                if r and r['stage_tag'] == 'Pullback':
+                    label += ' (Pullback)'
+                if r:
+                    r['legacy_stage'] = df.iloc[-1].get('stage', '')
+                df.at[last, 'vc_stage'] = label
+                df.at[last, 'stage'] = label
+                df.at[last, 'entry_block'] = r.get('entry_block', '') if r else 'No weekly stage'
 
             try:
                 self._build_stage_signal_sheets(wb, ticker_data_dict, results, regime)
@@ -329,7 +344,7 @@ class ExcelReportGenerator:
         'WATCH': ('FFF2CC', None), 'HOLD': ('E2EFDA', None), 'HOLD-WATCH': ('E2EFDA', None),
         'SELL': ('FF6B6B', 'FFFFFF'), 'TIGHTEN': ('FF9800', 'FFFFFF'), 'WARN': ('FFD93D', None),
         'EXIT-ZONE': ('FCE4EC', None), 'AVOID': ('D9D9D9', None), 'STALE': ('D9D9D9', None),
-        'NO-BUY': ('F8CBAD', None),
+        'NO-BUY': ('F8CBAD', None), 'CHECK-DATE': ('FFCC80', None),
     }
 
     def _rs_label(self):
@@ -434,7 +449,6 @@ class ExcelReportGenerator:
             c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
 
         min_adv = cfg['min_adv_crore']
-        fcfg = self.config.get('fundamentals', {}) or {}
         rows = []
         for t, r in results.items():
             if pd.notna(r['adv_cr']) and r['adv_cr'] < min_adv:
@@ -444,19 +458,11 @@ class ExcelReportGenerator:
                 r['action'], r['reason'] = 'STALE', f"Last data {r['as_of']:%d-%b} — not tradeable on frozen data"
             elif mkt_weak and r['action'] in ('BUY', 'ADD'):
                 r['reason'] += f' | MARKET {STAGE_NAMES[regime["stage"]].upper()}'
-            df = ticker_data_dict.get(t)
-            r['legacy_stage'] = df['stage'].iloc[-1] if df is not None and 'stage' in df.columns else ''
             r['q'], r['q_line'], r['q_rec'] = self._quality(t)
             if t in stale:
                 r['provisional'] = ''
-            elif r['q'] == 'WEAK' and fcfg.get('block_weak') and r.get('provisional') in ('BUY', 'ADD'):
-                r['provisional'] = 'NO-BUY'
-            if r['action'] in ('BUY', 'ADD', 'BUY-EXT') and r['q']:
-                if r['q'] == 'WEAK' and fcfg.get('block_weak'):
-                    r['action'] = 'NO-BUY'
-                    r['reason'] = f"Weak fundamentals ({r['q_line']}) — blocked by fundamentals.block_weak"
-                else:
-                    r['reason'] += f" | Quality: {r['q']}"
+            elif r['action'] in ('BUY', 'ADD', 'BUY-EXT') and r['q']:
+                r['reason'] += f" | Quality: {r['q']}"
             rows.append(r)
 
         order = {a: i for i, a in enumerate(self._ACTION_ORDER)}
@@ -512,7 +518,7 @@ class ExcelReportGenerator:
             put(ri, 21, float(r['base_stop']) if pd.notna(r['base_stop']) else None, _NUMBER_FMT_2DP)
             put(ri, 22, float(r['pivot']) if pd.notna(r['pivot']) else None, _NUMBER_FMT_2DP)
             put(ri, 23, r['adv_cr'], _NUMBER_FMT_1DP)
-            put(ri, 24, r['legacy_stage'])
+            put(ri, 24, r.get('legacy_stage', ''))
             if r['q']:
                 self._fill_quality(put(ri, 25, r['q']), r['q'])
                 ws.cell(row=ri, column=26, value=r['q_line'] or None)
@@ -675,6 +681,7 @@ class ExcelReportGenerator:
                 f"Last data {r['as_of']:%d-%b-%Y} — price stopped updating; no signal on frozen data"
                 if action == 'STALE' else
                 (f"SELL fired week of {pd.Timestamp(r['last_signal_week']):%d-%b} (missed?). " if missed_sell else '')
+                + ("Check buy_date before applying an earlier SELL. " if action == 'CHECK-DATE' else '')
                 + r['reason'] + (' | last week closed below the trailing stop' if stop_hit else '')
                 + (f" | ⚠ today's price is below the stop: SELL if Friday closes below {r['trail_stop']:,.2f}"
                    if (not stop_hit and r['close'] < r['trail_stop']) else '')))
@@ -1517,6 +1524,8 @@ class ExcelReportGenerator:
                 continue
             latest = df.iloc[-1]
 
+            if latest.get('entry_block', ''):
+                continue
             stage = latest.get('stage', 'N/A')
             rs_ratio = latest.get('rs_ratio')
             deliv_30d = latest.get('deliv_avg_30d')
@@ -1571,7 +1580,7 @@ class ExcelReportGenerator:
             # Strict mode (only play outperformers): never bypass, even in an
             # outage — an empty shortlist with a red banner beats an unfiltered one.
             if not rs_outage or self._rs_strict():
-                if pd.isna(rs_ratio) or rs_ratio < min_rs:
+                if pd.isna(rs_ratio) or rs_ratio < min_rs or (self._rs_strict() and rs_ratio <= 0):
                     continue
             if pd.isna(deliv_30d) or deliv_30d < min_deliv:
                 continue
@@ -2015,7 +2024,8 @@ class ExcelReportGenerator:
             #   PULLBACK  = Stage 2 that has dipped back to a rising WMA → continuation
             #               buy on the dip (tighter stop); NOT the same as a fresh breakout.
             #   WATCH     = base still forming — don't pre-empt it.
-            turn_ok = wma_slope == 'Rising' and (cross_confirmed or rs_trend == 'Improving')
+            turn_ok = (not latest.get('entry_block', '') and wma_slope == 'Rising'
+                       and (cross_confirmed or rs_trend == 'Improving'))
             # Strict RS rule: a turnaround is only a BUY tier once the stock is
             # actually outperforming the benchmark; until then it stays WATCH.
             if self._rs_strict() and not (pd.notna(rs_ratio) and rs_ratio > 0):

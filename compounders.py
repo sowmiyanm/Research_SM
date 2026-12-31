@@ -144,6 +144,8 @@ def evaluate(g, ticker_data, results):
             rs_ok = pd.notna(r.get("rs")) and r.get("rs", 0) > 0
             if t in stale or not r:
                 status, why = "COMPOUNDER — NO PRICE DATA", "price data stale/missing"
+            elif r.get("entry_block") and liquid:
+                status, why = "COMPOUNDER — WAIT FOR TRIGGER", r["entry_block"]
             elif r.get("action") in ("BUY", "ADD") and rs_ok and liquid:
                 state, txt = entry_status(r, ext_max)
                 if state == "valid":
