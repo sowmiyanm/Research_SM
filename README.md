@@ -1454,6 +1454,27 @@ only reads its local cache, even if Ollama is offline.
    The temporary `--model` override does not change the Excel/viewer selection: set
    `intelligence.model` in `config.json` to the desired model before regenerating the report.
    Only compare models on the same cached PDFs and check the extracted statements against the source.
+
+   **Slow inference or read timeout?** On small CPU/RAM machines, start with a single document:
+
+   ```powershell
+   .\run.bat intelligence RELIANCE --cached-only --days 90 --max-documents 1 --max-chunks 1
+   ```
+
+   This limits a test to one new chunk of one document, without calling it analyzed prematurely.
+   Omit `--max-chunks 1` to continue processing all remaining chunks. The command prints PDF page ranges, chunk progress, elapsed generation time and the specific
+   exception if a chunk fails. Ollama streams its JSON response; the default inactivity/read timeout
+   is 900 seconds (15 minutes without response data, not a document-wide limit). Chunk checkpoints in
+   `data_cache/intelligence/chunks/` are saved after complete responses and reused on retry. You can
+   stop with Ctrl+C and restart the command after closing other applications. Only complete document
+   analyses appear as evidence-backed rows in the report. Change `intelligence.inference` in
+   `config.json` if necessary: default `chunk_chars=4000`, `num_ctx=4096`, `num_predict=1000`,
+   `max_insights=3`, `read_timeout_seconds=900`. Smaller chunks/context and fewer insights per chunk
+   can help low-memory machines, at the cost of less cross-page context or fewer extracted details.
+   Changing generation settings starts new checkpoints; changing only timeout reuses existing ones.
+   Already-complete analyses remain cached by model tag. Use `ollama ps` in another PowerShell window
+   to see whether the model is loaded and running on CPU/GPU. The first model load may be slow.
+   Even with streaming, an underpowered system may still time out during model load or prompt evaluation.
 5. Run `.\run.bat` to regenerate the workbook, then open **Intelligence**
    in Excel or `.\run.bat viewer` at [localhost](http://127.0.0.1:8766/).
 

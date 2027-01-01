@@ -81,6 +81,7 @@
     "watchlist": [],
     "bse_codes": {"RELIANCE": "500325"},
     "model": "qwen3:4b",
+    "inference": {"chunk_chars": 4000, "num_ctx": 4096, "num_predict": 1000, "max_insights": 3, "read_timeout_seconds": 900},
     "_comment": "Optional POC. Change model to an installed Ollama tag. Default: holdings + watchlist; BSE requires verified six-digit scrip codes keyed by NSE symbol. Daily report reads cache only."
   },
   "compounders": {
