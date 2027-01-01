@@ -4,9 +4,9 @@ Run the daily report, then open **Signal Research** in Excel or use the same tab
 on localhost. Use the report date and Decision column to distinguish the latest
 close from the completed weekly signal. The viewer reads the saved workbook.
 
-1. Start with **In plan** for names selected by Action Plan. Watch only includes
-   eligible signals outside the plan. The default limit is 12 distinct positions,
-   including holdings. Review existing holdings separately on Action Plan.
+1. **Listed** means the candidate also appears in Action Plan; Research only means it does not.
+   Discovery is not limited by holdings count or the simulation slot setting.
+   Review existing holdings separately on Action Plan and Replacement Review.
 2. Compare BUY with BUY and ADD with ADD. Rank uses checks passed, then relative
    strength and ticker within each decision date and trigger. Known counts available
    checks. Unknown earns no point and indicates missing evidence.

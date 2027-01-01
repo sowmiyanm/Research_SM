@@ -12,7 +12,7 @@
   <header class="app-header">
     <div>
       <p class="eyebrow">LOCAL · READ ONLY</p>
-      <h1>Market Research</h1>
+      <h1>Stock Research &amp; Holdings</h1>
       <p id="report-meta" class="muted">Loading latest report…</p>
     </div>
     <button id="reload-button" class="secondary-button" type="button">Reload report</button>
@@ -21,7 +21,17 @@
   <nav id="sheet-tabs" class="sheet-tabs" aria-label="Report worksheets"></nav>
 
   <main>
-    <label id="plan-control" hidden><input type="checkbox" id="plan-only"> In plan only</label>
+    <section class="sheet-help" aria-label="Worksheet guide">
+      <h2 id="sheet-title">Worksheet guide</h2>
+      <p id="sheet-help"></p>
+      <p id="freshness" class="freshness"></p>
+      <p id="section-notes"></p>
+      <details><summary>Signal and metric dictionary (click to expand)</summary>
+        <dl id="signal-dictionary"></dl><dl id="metric-dictionary"></dl>
+      </details>
+    </section>
+    <label id="section-control" class="control" hidden><span>Table section</span><select id="section-select"></select></label>
+    <label id="plan-control" hidden><input type="checkbox" id="plan-only"> Listed in Action Plan only</label>
     <section class="toolbar" aria-label="Table controls">
       <label class="control search-control">
         <span>Search this sheet</span>
@@ -38,7 +48,7 @@
         <input id="filter-value" type="search" placeholder="Type a value…">
       </label>
       <label class="control header-control">
-        <span>Column labels from row</span>
+        <span>Column labels (advanced)</span>
         <select id="header-row"></select>
       </label>
       <button id="clear-button" class="secondary-button" type="button">Clear filters</button>

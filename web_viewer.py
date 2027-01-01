@@ -15,6 +15,7 @@ from zipfile import BadZipFile
 from urllib.parse import parse_qs, urlparse
 
 from openpyxl import load_workbook
+import report_help
 from openpyxl.utils import coordinate_to_tuple
 from openpyxl.utils.cell import range_boundaries
 
@@ -152,8 +153,26 @@ def sheet_payload(worksheet):
                            if isinstance(values[i], (int, float)) and cell.number_format != "General"}
         rows.append({"excelRow": row_number, "values": values, "formats": numeric_formats})
 
+    sections = report_help.sections_for(worksheet)
+    known_headers = report_help.header_rows(worksheet)
+    if known_headers and not sections:
+        header_row = known_headers[0]
+        header_candidates = [header_row]
+    if worksheet.title == "Daily Bands" and worksheet.max_row >= 2:
+        header_row, header_candidates = 2, [2]
+    if worksheet.title == "Guide":
+        header_row, header_candidates = 1, [1]
+    metric_help = {str(n): {str(c.column-1): report_help.metric(c.value) for c in worksheet[n]
+                           if c.value is not None and report_help.metric(c.value)}
+                   for n in set(header_candidates + known_headers)}
     return {
         **sheet_summary(worksheet),
+        "headerRow": header_row,
+        "headerCandidates": header_candidates,
+        "sections": sections,
+        "help": report_help.TABS.get(worksheet.title, "Read the worksheet notes and verify source dates."),
+        "metricHelp": metric_help,
+        "actions": report_help.ACTIONS,
         "columnFormats": formats,
         "data": rows,
     }
@@ -223,6 +242,8 @@ class ReportViewerHandler(BaseHTTPRequestHandler):
                 payload = {
                     **report_metadata(path),
                     "sheets": [sheet_summary(ws) for ws in workbook.worksheets],
+                    "freshness": ({str(r[0]): str(r[1]) for r in workbook["Data Status"].iter_rows(min_row=3, values_only=True)
+                                   if r[0] is not None} if "Data Status" in workbook else {}),
                 }
             send_json(self, 200, payload)
         except (OSError, ValueError, BadZipFile) as exc:

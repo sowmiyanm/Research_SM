@@ -117,6 +117,7 @@ class ExcelReportGenerator:
 
         wb = Workbook()
         self._planned_symbols = set()
+        self._discovery_candidates = []
         self._position_label = "Check Action Plan"
         self._plan_holdings = None
 
@@ -322,6 +323,11 @@ class ExcelReportGenerator:
         except Exception as e:
             logger.warning(f"Guide sheet skipped: {e}")
 
+        import review_support
+        import report_help
+        review_support.build(self, wb, ticker_data_dict, results, benchmark_df)
+        report_help.add_help(wb)
+
         # Atomic write: an interrupted save must not leave a truncated report
         # in place of yesterday's good one.
         import os, tempfile
@@ -460,7 +466,7 @@ class ExcelReportGenerator:
                    'vs SMA %', 'SMA Slope %', f'RS {bname} %', 'RS SMA', 'RS Trend',
                    'RS 30D %', 'Vol x (wk)', 'Trail Stop', 'Base Stop', 'Pivot', 'ADV cr',
                    'Legacy Stage', 'Quality', 'Fundamentals', 'Profit Gr %', 'Rev Gr %',
-                   'ROE %', 'D/E', 'P/E', 'Latest Result', 'Result Verdict']
+                   'ROE %', 'D/E', 'P/E', 'Latest Result', 'Result Verdict', 'As Of', 'Decision date']
         hdr = 4
         for i, h in enumerate(headers, 1):
             c = ws.cell(row=hdr, column=i, value=h)
@@ -552,12 +558,15 @@ class ExcelReportGenerator:
                 self._fill_quality(put(ri, 33, qm['verdict']),
                                    {'MIXED': 'OK'}.get(qm['verdict'], qm['verdict']))
 
+            put(ri, 34, str(pd.Timestamp(r["as_of"]).date()))
+            put(ri, 35, str(pd.Timestamp(r["week_close_date"]).date()))
+
         last = hdr + len(rows)
         ncol = len(headers)
         ws.auto_filter.ref = f"A{hdr}:{get_column_letter(ncol)}{max(last, hdr)}"
         ws.freeze_panes = f"B{hdr + 1}"
         widths = [13, 9, 16, 11, 46, 12, 10, 10, 18, 7, 10, 10, 8, 8, 10, 9, 9, 9, 7, 10, 10, 10, 7, 16,
-                  9, 40, 8, 8, 7, 6, 7, 46, 9]
+                  9, 40, 8, 8, 7, 6, 7, 46, 9, 15, 15]
         for i, wdt in enumerate(widths, 1):
             ws.column_dimensions[get_column_letter(i)].width = wdt
 
@@ -677,7 +686,7 @@ class ExcelReportGenerator:
                                        f"(from holdings.csv)").font = _FONT_BOLD_SIZE14
         headers = ['STOCK', 'Action', 'Reason', 'If wk closed today', 'Stage', 'Buy Price',
                    'Close', 'P&L %', 'Trail Stop (30W SMA)', 'To Stop %', f'RS {self._rs_label()} %', 'Stop Hit (week close)?',
-                   'Quality', 'Fundamentals', 'Latest Result']
+                   'Quality', 'Fundamentals', 'Latest Result', 'As Of', 'Decision date']
         for i, h in enumerate(headers, 1):
             c = ws.cell(row=2, column=i, value=h)
             c.font = _FONT_BOLD; c.fill = _FILL_GREY
@@ -728,8 +737,10 @@ class ExcelReportGenerator:
                 rc = ws.cell(row=ri, column=15, value=self._qr_line(qm))
                 if qm['verdict'] == 'WEAK':
                     rc.font = Font(bold=True, color='C00000')
+            ws.cell(ri, 16, str(pd.Timestamp(r["as_of"]).date()))
+            ws.cell(ri, 17, str(pd.Timestamp(r["week_close_date"]).date()))
             ri += 1
-        for i, wdt in enumerate([13, 10, 50, 12, 10, 10, 10, 8, 12, 9, 9, 9, 9, 44, 50], 1):
+        for i, wdt in enumerate([13, 10, 50, 12, 10, 10, 10, 8, 12, 9, 9, 9, 9, 44, 50, 15, 15], 1):
             ws.column_dimensions[get_column_letter(i)].width = wdt
         ws.freeze_panes = 'B3'
 

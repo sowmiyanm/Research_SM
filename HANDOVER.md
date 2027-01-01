@@ -1,5 +1,8 @@
 # HANDOVER — running and maintaining this system on your own
 
+**Research-first update:** Discovery is independent of holdings count. Replacement Review is an advisory comparison, not a swap. Data Status records coverage and source dates; the viewer and Excel Guide share column and tab explanations. The 12-slot setting is for offline simulations only. See README.
+
+
 > Read with: **README.md** (what every sheet and column means, and the daily checklist in §6.1). This file covers what was built, how it fits together, what to do every
 > day, quarter and year, and how to fix things when they break.
 >

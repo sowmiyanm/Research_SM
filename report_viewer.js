@@ -4,6 +4,7 @@ const PAGE_SIZE = 100;
 let requestId = 0;
 const state = {
   version: null,
+  sections: [], activeSection: null, metricHelp: {}, actions: {},
   sheets: [],
   currentSheet: null,
   rows: [],
@@ -49,7 +50,8 @@ function excelColumnName(index) {
 function columnLabels() {
   const header = state.rows.find((row) => row.excelRow === state.headerRow);
   const used = new Map();
-  return state.columnFormats.map((_format, index) => {
+  const length = state.activeSection && !state.activeSection.header ? 1 : state.activeSection && header ? header.values.reduce((n,v,i)=>v != null && v !== "" ? i+1 : n, 0) : state.columnFormats.length;
+  return state.columnFormats.slice(0,length).map((_format, index) => {
     const value = header ? header.values[index] : null;
     const base = value === null || value === undefined || String(value).trim() === ""
       ? excelColumnName(index)
@@ -132,11 +134,17 @@ async function loadSheet(name, canReload = true) {
   planOnly.checked = false;
   document.getElementById("plan-control").hidden = true;
   state.currentSheet = name;
+  state.activeSection = null;
+  state.sections = [];
+  document.getElementById("section-control").hidden = true;
+  document.getElementById("section-notes").textContent = "";
+  document.getElementById("sheet-help").textContent = "";
   state.page = 0;
   state.sortColumn = null;
   state.sortDirection = 1;
   elements.search.value = "";
   elements.filterValue.value = "";
+  elements.filterColumn.value = "";
   renderTabs();
   showStatus(`Loading ${name}…`);
   try {
@@ -150,6 +158,26 @@ async function loadSheet(name, canReload = true) {
     state.columnFormats = payload.columnFormats;
     state.headerRow = payload.headerRow;
     state.headerCandidates = payload.headerCandidates;
+    state.metricHelp = payload.metricHelp || {};
+    state.actions = payload.actions || {};
+    state.sections = payload.sections || [];
+    document.getElementById("sheet-title").textContent = name;
+    document.getElementById("sheet-help").textContent = payload.help || "";
+    fillDictionary("signal-dictionary", state.actions);
+    const sectionSelect = document.getElementById("section-select");
+    sectionSelect.replaceChildren();
+    for (const section of state.sections) {
+      const option = document.createElement("option");
+      option.value = String(section.start);
+      option.textContent = section.title;
+      sectionSelect.append(option);
+    }
+    if (state.sections.length) {
+      const preferred = state.sections.find(s => s.title.startsWith("1. YOUR HOLDINGS")) || state.sections[0];
+      sectionSelect.value = String(preferred.start);
+      document.getElementById("section-control").hidden = false;
+      selectSection(preferred);
+    }
     document.getElementById("plan-control").hidden = name !== "Signal Research";
     renderHeaderOptions();
     renderFilterOptions();
@@ -159,7 +187,36 @@ async function loadSheet(name, canReload = true) {
   }
 }
 
+function fillDictionary(id, entries) {
+  const list = document.getElementById(id);
+  list.replaceChildren();
+  for (const [key, meaning] of Object.entries(entries)) {
+    const term = document.createElement("dt"), definition = document.createElement("dd");
+    term.textContent = key; definition.textContent = meaning;
+    list.append(term, definition);
+  }
+}
+
+function selectSection(section) {
+  state.activeSection = section;
+  state.headerRow = section.header || section.start;
+  state.headerCandidates = [state.headerRow];
+  state.page = 0; state.sortColumn = null;
+  const notes = state.rows.filter(r => ((state.currentSheet === "Action Plan" ? r.excelRow <= 5 : r.excelRow < state.sections[0].header) || (r.excelRow >= section.start && r.excelRow <= section.end))
+    && r.values.filter(v => v != null && v !== "").length === 1);
+  document.getElementById("section-notes").textContent = notes.map(r => r.values.find(v=>v != null && v !== "")).join(" • ");
+}
+
+document.getElementById("section-select").addEventListener("change", () => {
+  const section = state.sections.find(s => s.start === Number(document.getElementById("section-select").value));
+  if (!section) return;
+  selectSection(section);
+  elements.filterColumn.value = ""; elements.search.value = ""; elements.filterValue.value = "";
+  renderHeaderOptions(); renderFilterOptions(); updateRows();
+});
+
 function renderHeaderOptions() {
+  elements.headerRow.disabled = !!state.activeSection;
   elements.headerRow.replaceChildren();
   for (const rowNumber of state.headerCandidates) {
     const option = document.createElement("option");
@@ -196,7 +253,12 @@ function updateRows() {
   const planIndex = research && document.getElementById("plan-only").checked
     ? state.rows.find(r => r.excelRow === 4)?.values.indexOf("Action Plan") : -1;
   let rows = state.rows.filter((row) => {
-    if (planIndex >= 0 && row.values[planIndex] !== "In plan") return false;
+    if (state.activeSection) {
+      const s = state.activeSection;
+      if (!s.header || row.excelRow <= s.header || row.excelRow > s.end ||
+          row.values.filter(v=>v != null && v !== "").length < 2) return false;
+    }
+    if (planIndex >= 0 && !["Listed", "In plan"].includes(row.values[planIndex])) return false;
     if (query && !row.values.some((value) => String(value ?? "").toLocaleLowerCase().includes(query))) {
       return false;
     }
@@ -245,7 +307,8 @@ function renderTable() {
     button.textContent = label || excelColumnName(index);
     const marker = state.sortColumn === index ? (state.sortDirection === 1 ? " ↑" : " ↓") : " ↕";
     button.append(document.createTextNode(marker));
-    button.title = `Sort by ${label}`;
+    const explanation = state.metricHelp[String(state.headerRow)]?.[String(index)];
+    button.title = explanation ? `${explanation} Click to sort.` : `Sort by ${label}`;
     button.addEventListener("click", () => {
       if (state.sortColumn === index) state.sortDirection *= -1;
       else {
@@ -266,16 +329,33 @@ function renderTable() {
     const rowNumber = document.createElement("td");
     rowNumber.textContent = String(row.excelRow);
     tr.append(rowNumber);
-    row.values.forEach((value, index) => {
+    row.values.slice(0, labels.length).forEach((value, index) => {
       const td = document.createElement("td");
       td.textContent = displayValue(value, row.formats?.[index] ?? "General");
       if (typeof value === "number") td.classList.add("numeric");
-      if (value !== null && value !== undefined) td.title = String(value);
+      if (value !== null && value !== undefined) {
+        const token = String(value).replace(/^★\s*/, "").split(" — ")[0];
+        const isSignal = /action|trigger|status|do this|if wk closed|signal|growth|delivery|sector lead/i.test(labels[index]);
+        td.title = isSignal && state.actions[token] ? `${token}: ${/if wk closed/i.test(labels[index]) ? "Provisional preview, not confirmed. " : ""}${state.actions[token]}` : String(value);
+        if (isSignal && state.actions[token]) {
+          td.classList.add("explained");
+          if (["BUY", "ADD", "HOLD", "Pass"].includes(token)) td.classList.add("signal-positive");
+          if (["WARN", "TIGHTEN", "HOLD-WATCH", "HOLD-WEAK", "BUY-EXT", "CHECK-DATE"].includes(token)) td.classList.add("signal-review");
+          if (["SELL", "NO-BUY", "AVOID", "Fail"].includes(token)) td.classList.add("signal-block");
+          if (["STALE", "Unknown", "NO DATA"].includes(token)) td.classList.add("signal-unknown");
+        }
+      }
       tr.append(td);
     });
     tbody.append(tr);
   }
   elements.table.replaceChildren(thead, tbody);
+  const explanations = {};
+  labels.forEach((label, i) => {
+    const help = state.metricHelp[String(state.headerRow)]?.[String(i)];
+    if (help) explanations[label] = help;
+  });
+  fillDictionary("metric-dictionary", explanations);
   elements.status.hidden = true;
   elements.tableScroll.hidden = false;
 
@@ -284,8 +364,14 @@ function renderTable() {
   elements.previous.disabled = state.page === 0;
   elements.next.disabled = state.page + 1 >= pageCount;
   elements.pageLabel.textContent = `Page ${state.page + 1} of ${pageCount}`;
-  elements.rowCount.textContent =
-    `${state.filteredRows.length.toLocaleString()} of ${state.rows.length.toLocaleString()} rows`;
+  const scope = state.activeSection ? state.rows.filter(r => state.activeSection.header &&
+    r.excelRow > state.activeSection.header && r.excelRow <= state.activeSection.end &&
+    r.values.filter(v=>v != null && v !== "").length >= 2).length : state.rows.length;
+  elements.rowCount.textContent = `${state.filteredRows.length.toLocaleString()} of ${scope.toLocaleString()} rows`;
+  if (!state.filteredRows.length) {
+    elements.status.hidden = false;
+    elements.status.textContent = "No matching data rows. Check the section notes or clear filters.";
+  }
 }
 
 async function loadReport(preferred = null, canReload = true) {
@@ -297,7 +383,11 @@ async function loadReport(preferred = null, canReload = true) {
     if (id !== requestId) return;
     state.version = payload.version;
     state.sheets = payload.sheets;
-    elements.reportMeta.textContent = `${payload.report} · modified ${payload.modified}`;
+    elements.reportMeta.textContent = `${payload.report} · file saved ${payload.modified} (not a live quote)`;
+    const f = payload.freshness || {};
+    document.getElementById("freshness").textContent = f["Latest stock close"]
+      ? `Latest stock close: ${f["Latest stock close"]} · Benchmark: ${f["Benchmark close"]} · Kite export: ${f["Kite fundamentals export"]} · See Data Status for coverage; compare with expected trading session.`
+      : "Source dates unavailable in this older workbook. Regenerate the report and check original data dates.";
     if (!state.sheets.length) {
       showStatus("The latest report contains no worksheets.", true);
       return;

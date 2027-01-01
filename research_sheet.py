@@ -63,7 +63,8 @@ def current_rows(g, stocks, results, bench, cache_dir):
     holdings = getattr(g, "_plan_holdings", None)
     if holdings is None:
         holdings = sa.load_holdings(g.config.get("holdings_file", "holdings.csv"))
-    weights = sector_weights(holdings, results, g.ticker_metadata, stale)
+    weights = (sector_weights(holdings, results, g.ticker_metadata, stale)
+               if getattr(holdings, "available", True) else None)
     records = []
     for sym, r in results.items():
         if sym in holdings or sym in stale or r["action"] not in ("BUY", "ADD"):
@@ -129,7 +130,7 @@ def build(g, wb, stocks, results, bench):
     planned = getattr(g, "_planned_symbols", set())
     if not rows.empty:
         rows = rows.copy()
-        rows["plan"] = ["In plan" if sym in planned else "Watch only" for sym in rows.symbol]
+        rows["plan"] = ["Listed" if sym in planned else "Research only" for sym in rows.symbol]
     ws = wb.create_sheet("Signal Research", 1)
     ws.sheet_view.showGridLines = False
     labels = ["WEEKLY RESEARCH   /   " + getattr(g, "_position_label", "Check Action Plan"),
@@ -177,7 +178,7 @@ def snapshot(rows, source, config, directory=None):
     now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     folder = Path(directory or Path(qr.CACHE_PATH).parent / "research_snapshots")
     folder.mkdir(parents=True, exist_ok=True)
-    doc = dict(position_limit=action_plan.position_limit(config), captured_at=now.isoformat(), source=source, settings=research.settings(config),
+    doc = dict(simulation_slots=action_plan.position_limit(config), captured_at=now.isoformat(), source=source, settings=research.settings(config),
                pat_threshold_pp=qr._cfg(config)["accel_pp"],
                candidates=json.loads(rows.to_json(orient="records", date_format="iso")))
     name = now.strftime("%Y%m%d_%H%M%S_%f") + ".json"

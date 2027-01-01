@@ -141,3 +141,20 @@ td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
   .row-count { width: 100%; margin: 0; }
   .table-scroll { max-height: calc(100vh - 390px); }
 }
+
+.sheet-help { background: #fff; border: 1px solid #dbe3ed; border-radius: 10px; padding: 16px; margin-bottom: 14px; line-height: 1.55; }
+.sheet-help h2 { font-size: 18px; margin: 0 0 4px; }
+.sheet-help p { margin: 5px 0; }
+.sheet-help .freshness { font-size: 13px; color: #45576b; background: #eef5fb; padding: 8px; border-radius: 6px; }
+.sheet-help details { margin-top: 8px; font-size: 13px; }
+.sheet-help summary { cursor: pointer; font-weight: 650; }
+.sheet-help dl { display: grid; grid-template-columns: minmax(100px, 180px) 1fr; gap: 6px 12px; }
+.sheet-help dt { font-weight: 650; }
+.sheet-help dd { margin: 0; }
+#section-control, #plan-control { margin-bottom: 12px; }
+#section-control[hidden], #plan-control[hidden] { display: none; }
+td.explained { text-decoration: underline dotted; text-underline-offset: 3px; }
+td.signal-positive { color: #15643a; font-weight: 650; }
+td.signal-review { color: #995500; font-weight: 650; }
+td.signal-block { color: #a52121; font-weight: 650; }
+td.signal-unknown { color: #64748b; }

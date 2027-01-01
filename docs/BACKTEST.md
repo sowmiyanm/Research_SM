@@ -2,6 +2,9 @@
 
 Use this offline study to check whether the technical triggers add information beyond the Nifty 500. It reads local data only. It does not log in to Kite, place orders, read your holdings, change the cache or generate a new daily report.
 
+The configured `action_plan.max_positions` (default 12) is a simulation assumption only.
+It does not restrict the live stock discovery lists or imply recommended portfolio size.
+
 ## Run it
 
 After setup and a successful historical download, run `run.bat backtest` on Windows or `bash run.sh backtest` on Linux and macOS. Results go to `backtest_output/`. A repeat run replaces files there. Use a separate output directory to compare assumptions.

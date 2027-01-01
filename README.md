@@ -1,4 +1,4 @@
-# NSE Stock Screener — Plain-English Guide
+# Research_SM — Stock Research & Holdings Intelligence
 
 > **Who this is for:** anyone who opens the daily Excel report, including someone who has
 > never heard of "Weinstein", "relative strength" or "delivery %". Sections 1–2 explain the
@@ -28,7 +28,7 @@
 > itself.
 >
 > **How often?** Run it **every weekday evening after ~7 pm IST** (when NSE publishes the day's
-> data), but **act on buy/sell signals once a week**, using the Friday-evening or weekend run.
+> data), but **review confirmed buy/sell signals once a week**, using the Friday-evening or weekend run.
 > The step-by-step routine is the [daily checklist (section 6.1)](#61-daily-checklist-the-routine-in-one-place).
 
 > **Maintaining it yourself:** see **HANDOVER.md** (what was built, maintenance calendar,
@@ -36,14 +36,68 @@
 
 ---
 
-## Review weekly signals
+## Start here: what this system is for
 
-Open **Signal Research** (second tab) in Excel or on the [local viewer](http://127.0.0.1:8766/).
-Select **In plan** to focus on candidates that fit the available slots. Compare
-the latest close with the ceiling and check which of Growth, Delivery and Sector
-lead passed. **Unknown** means evidence is missing. Use Action Plan for holdings
-and exits. The viewer reads the last generated workbook. Regenerate it before
-reloading to see new data. [Scoring and exposure details](docs/SIGNAL_RESEARCH.md).
+**Discover stocks worth studying, and understand the performance and risks of stocks you already own.**
+It organizes evidence from NSE prices and delivery, the Nifty 500 benchmark, quarterly filings,
+and optional Kite fundamentals and manual holdings. A label such as BUY means the technical
+research rule has triggered, not that you should buy. SELL is an exit-rule alert, not an executed
+sale. No orders are placed, and the report does not build or allocate your portfolio.
+
+### A five-minute routine for a first-time user
+
+1. Run the daily report, then open Excel or run the local viewer (commands above).
+2. Open **Data Status**. Compare the latest stock and benchmark dates with the latest expected
+   NSE trading session. A newly generated file can contain old data. Check the individual
+   As Of date and completed-week Decision date on Signals and Holdings.
+3. Open **Action Plan → Your holdings** to understand warnings first. Read the reason, not
+   just the action. Missing data or CHECK-DATE means verify, not sell.
+4. Open **Action Plan → New research candidates**, then **Signal Research**. All currently
+   eligible new discoveries appear regardless of how many stocks you hold (even if the file
+   of holdings is missing). Existing holdings are separately monitored. BUY and ADD are
+   ranked separately in Signal Research; Passed is the number of supporting checks out of
+   three, Known is the number that could actually be evaluated.
+5. Study the company: read Results, compare sector/peers, valuation, balance sheet, annual
+   report and announcements. Check the latest price against the entry ceiling. A high score
+   is not a return forecast. Write down your own thesis before making any decision.
+
+### What does the evidence mean?
+
+| Research factor | What passes | What it does NOT establish |
+|---|---|---|
+| Growth | Positive and accelerating YoY revenue and profit; profit acceleration above configured threshold | Sustainable future growth or a fair valuation |
+| Delivery | Last 5 sessions vs previous 20: delivered quantity ≥1.25×, volume ≥1×, price rises, over half of delivery on up days | Institutional buying or future price direction |
+| Sector lead | Default ≥4 other peers; positive median 63-session excess vs benchmark; ≥60% above 50-session average | Every stock in the industry will outperform |
+| Known / Passed | Missing or incomparable information earns no point; tie-break by RS then symbol | A probability of success |
+
+### Replacement Review (optional)
+
+If a held stock has a technical warning (SELL, TIGHTEN, WARN, HOLD-WEAK or HOLD-WATCH),
+the sheet shows up to three currently eligible non-held discoveries with stronger relative
+strength on the same completed decision date, in Action Plan order. It also shows
+both quality/result labels, with Unknown for missing grades. For example, a held
+stock at −8% RS and a candidate at +15% RS have a 23 percentage-point gap. That
+is a reason to compare the businesses, not a reason by itself to sell or buy.
+Stale/missing holding data or no comparable candidates produces no comparison.
+Check taxes, charges, valuation and both theses independently. Holdings count and sector
+weights are informational; none suppress eligible stock discoveries.
+
+### How to read the website and workbook
+
+Each viewer tab has a purpose and interpretation at the top. Hover column headings or
+open the expandable dictionary for metric definitions and action meanings. For sheets
+with multiple tables, choose the appropriate **Table section** before sorting/filtering.
+Excel includes the same tab descriptions in the Guide and as comments on A1, and metric
+comments on key header cells (hover the comment marker). The workbook and viewer use the
+same underlying values. The viewer does not fetch quotes: regenerate the workbook then
+reload it. Older workbooks lack the new columns and source status; regenerate them.
+
+The quantity and position value columns are optional illustrations using configured risk
+and size assumptions, not allocation advice. The 12-position default is only an offline
+simulation setting; it does not limit discovery. Backtesting tests historical rules,
+not guaranteed future performance, and needs dated historical input coverage.
+
+[Scoring and exposure details](docs/SIGNAL_RESEARCH.md) · [Backtest assumptions](docs/BACKTEST.md)
 
 ## Contents
 
@@ -74,12 +128,12 @@ reloading to see new data. [Scoring and exposure details](docs/SIGNAL_RESEARCH.m
 ## 1. The big idea in one minute
 
 Every stock goes through a repeating **life-cycle**. It rests, rises, tops out and falls.
-The rising phase is the only one where owning it pays well. This tool checks ~1,000 NSE
+The method focuses on the rising phase; other investment approaches may differ. This tool checks ~1,000 NSE
 stocks every day and answers three questions for each:
 
 1. **Which phase is it in?** (resting, rising, topping, falling)
 2. **Is it doing better than the overall market?** (we only want the leaders)
-3. **Are serious investors buying it?** (shares actually taken home, not day-traded)
+3. **Is delivery activity consistent with demand?** (shares delivered, not buyer identity)
 
 It does the same for **sectors**, so you can see which industries are heating up. It also
 checks **your own holdings**, so you know when one has stopped behaving well.
@@ -185,11 +239,14 @@ Heavy volume on a *falling* day is a warning: big holders may be selling.
 
 ## 3. What's in the Excel file — sheet by sheet
 
-The file is named `Delivery_Report_YYYY-MM-DD.xlsx` (the date of the prices inside). Its 14 tabs, in order, each described in 3.1–3.12 below:
+The file is named `Delivery_Report_YYYY-MM-DD.xlsx`. The filename is a report date, not a guarantee of source freshness. The following tabs are available when their inputs/settings permit (order may vary):
 
 | # | Sheet | One-line purpose | Look at it… |
 |---|---|---|---|
-| 1 | **Action Plan** | **What to do now:** your holdings (sell/tighten/hold with exit prices), new buy candidates with a 7-point checklist, buy zone, stop and quantity, what may trigger this week, sectors to focus on, fresh strong results | **Daily, first** |
+| 1 | **Action Plan** | **What to review now:** your holdings (sell/tighten/hold with exit prices), new buy candidates with a 7-point checklist, buy zone, stop and quantity, what may trigger this week, sectors to focus on, fresh strong results | **Daily, first** |
+| — | **Signal Research** | Rank fresh eligible new triggers by three research checks | Daily |
+| — | **Replacement Review** | Advisory matched-week comparison of flagged holdings and study candidates | When reviewing holdings |
+| — | **Data Status** | Source dates and coverage; check before interpreting signals | Daily |
 | 2 | **Compounders** | Companies growing revenue AND profit ≥15% YoY in each of the last 3 quarters, and the **★ VERY IMPORTANT BUY** trigger | **Daily, second** |
 | 3 | **Signals** | A BUY/SELL/HOLD verdict for every stock, using the 30-week line + RS vs Nifty 500 | Daily |
 | 4 | **Holdings** | Verdict + trailing stop for **your** stocks (from `holdings.csv`) | **Daily** |
@@ -204,8 +261,7 @@ The file is named `Delivery_Report_YYYY-MM-DD.xlsx` (the date of the prices insi
 | 13 | **PEAD** | Stocks still moving after a strong reaction to quarterly results | During results season |
 | 14 | **Guide** | Built-in manual: every sheet, action word, colour, the routine and the rules | Whenever unsure |
 
-Each sheet has filters on its header row: click the ▼ arrow to sort or filter. The first
-columns stay frozen while you scroll.
+Where a sheet has an Excel filter, click the ▼ arrow to sort or filter. Use the viewer section selector for multi-table sheets. Header comments and Guide explain the key fields.
 
 ---
 
@@ -615,7 +671,10 @@ TIGHTEN, WARN** are *triggers* (something just changed on a completed week). The
 | **SELL** 🟥 | Trigger | Closed a week below the line after an uptrend (including a pullback that never recovered once the line stops rising), or entered a downtrend | Weinstein exits here |
 | **BASE** | State | Resting (Stage 1), nothing happening yet | Ignore until it becomes WATCH/BUY |
 | **AVOID** | State | Downtrend (Stage 4) | Don't touch |
-| **STALE** | — | Data is several days old (suspended, renamed, delisted) | Ignore; signals are frozen |
+| **STALE** | — | Price data is lagging | Verify; do not rely on frozen signals |
+| **BUY? / ADD?** | Preview | Possible unfinished-week trigger | Wait for confirmation |
+| **CHECK-DATE** | Review | Purchase date unavailable for old SELL | Verify ownership date before interpretation |
+| **NO DATA / Unknown** | Missing | Evidence unavailable or incomparable | Verify; no positive check earned |
 
 ---
 
@@ -641,7 +700,7 @@ positive · **yellow** = caution / watch · **orange** = tighten · **red / pink
 
 ## 6. How to use it — run daily, act weekly
 
-**The short version: run it every weekday evening, but make buy/sell decisions once a week.**
+**The short version: run every weekday evening; review completed weekly signals at week end.**
 The triggers are based on the *weekly* close, so they only become final after Friday's close.
 The daily runs keep you informed (holdings drifting towards a stop, sectors heating up) without
 pushing you to trade on noise.
@@ -649,7 +708,7 @@ pushing you to trade on noise.
 | When | Time | What you do |
 |---|---|---|
 | **Every weekday evening** (after ~7 pm IST) | run ~25 min, read 5–10 min | `bash run.sh` (Windows `run.bat`), open the report, **monitor**. No trading. See the [daily checklist](#61-daily-checklist-the-routine-in-one-place). |
-| **Friday evening or the weekend** | ~30 min | Run it (if Friday's run hasn't happened), then **decide**. Act on the final weekly triggers; place orders for Monday. |
+| **Friday evening or the weekend** | ~30 min | Run it (if Friday's run hasn't happened), then **decide**. Review the final weekly triggers and decide independently. |
 | **Once a month** | One long run (~40–70 min) + 2 min | `bash run.sh monthly` (Windows `run.bat monthly`): rebuilds the price history. **Also** download a fresh NSE corporate-actions CSV into `corporate_actions/` ([how](#corporate-actions-splits-bonuses-rights-demergers)) |
 | **After each results season** (mid-Feb, mid-May, mid-Aug, mid-Nov) | 5 min | New Kite Screener export into `fundamentals_drop/` (§10) |
 | **Whenever you buy or sell** | 1 min | Update `holdings.csv` |
@@ -674,10 +733,11 @@ pushing you to trade on noise.
 **Friday evening or the weekend: decide (~30 min).**
 
 1. **Run it again** (if you haven't since Friday's close), so the weekly signals are final.
-2. **Act on the Action Plan:**
-   - **Sells first:** SELL on any holding; for TIGHTEN, move your stop up to the exit price shown.
-   - **Then buys:** ★ VERY IMPORTANT BUY names first, then section 2 candidates passing 6–7 of 7
-     checks. Use the **Buy up to**, **Stop** and **Qty** columns. Check the chart and news first.
+2. **Review the Action Plan:**
+   - **Holdings first:** investigate SELL, TIGHTEN and WARN, reviewing the reason, costs and business thesis.
+   - **New opportunities:** study starred names and section 2 candidates; compare the seven checks
+     and Signal Research evidence. The **Buy up to**, **Stop** and **Qty** columns illustrate the rule,
+     not an instruction or allocation. Check current valuation, the chart, filing and news independently.
 3. **After trading, update `holdings.csv`** (symbol, buy price, quantity, buy date).
 
 **Occasionally**
@@ -942,7 +1002,7 @@ run.bat viewer  # Mac/Linux: bash run.sh viewer
 ```
 
 It opens a read-only page at `http://127.0.0.1:8766/` with worksheet tabs, global search,
-column filtering, sorting, pagination, and a selectable row for column labels. Use
+column filtering, sorting, pagination, section selection, contextual guides and metric tooltips. The expandable dictionary is also keyboard accessible. Use
 **Reload report** to refresh the visible sheet. Switching tabs also detects a newer workbook. The viewer only binds to localhost and
 reads the report; press Ctrl+C in the terminal to stop it.
 
@@ -1179,7 +1239,7 @@ You don't need to touch these. The ones a user might want:
 | `pead.enabled` | `true` | Turn the PEAD sheet off/on |
 | `holdings_file` | `"holdings.csv"` | Where your holdings list lives |
 | `action_plan.risk_per_trade_inr` | 10000 | **Set to your own risk.** Rupees you accept losing if a new trade's stop is hit; drives the suggested Qty |
-| `action_plan.max_positions` | 12 | Maximum distinct positions including holdings |
+| `action_plan.max_positions` | 12 | Offline weekly portfolio simulation slot default only; no discovery limit |
 | `action_plan.max_position_inr` | 200000 | **Set to your own limit.** Largest position the Action Plan will suggest |
 | `action_plan.min_stop_pct` | 4 | Stops closer than this % are widened (very tight stops get hit by normal noise) |
 
