@@ -415,6 +415,7 @@ def analyze_ticker(df, bench_w, bench_df, c, newest_date=None, holidays=None):
         'close': close,
         # close of the last COMPLETED week: stops/SELLs are judged on this, not on a mid-week day
         'week_close': float(last['close']),
+        'week_close_date': pd.Timestamp(last['last_date']),
         # 30W SMA including the still-forming week (what Friday's close will be measured against)
         'sma30w_forming': float(wall['sma'].iloc[-1]) if forming and pd.notna(wall['sma'].iloc[-1]) else sma,
         'as_of': pd.Timestamp(df['date'].iloc[-1]),
@@ -539,20 +540,31 @@ def apply_rs_to_frames(ticker_data, results, config):
     return out
 
 
+class UnavailableHoldings(dict):
+    """Empty for display, but cannot be treated as confirmation of zero positions."""
+    available = False
+
+
 def load_holdings(path='holdings.csv'):
     """Optional. CSV with columns: symbol, buy_price[, qty, buy_date]."""
     import os
     if not os.path.exists(path):
-        return {}
+        return UnavailableHoldings()
     try:
-        h = pd.read_csv(path)
+        h = pd.read_csv(path, keep_default_na=False)
         h.columns = [x.strip().lower() for x in h.columns]
+        if "symbol" not in h:
+            return UnavailableHoldings()
         out = {}
         for _, r in h.iterrows():
             sym = str(r.get('symbol', '')).strip().upper()
+            if not sym and any(str(v).strip() for v in r):
+                raise ValueError("Missing holding symbol")
             if sym and not sym.startswith('#'):
+                if pd.to_numeric(r.get("qty"), errors="coerce") == 0:
+                    continue
                 out[sym] = {k: r[k] for k in h.columns if k != 'symbol'}
         return out
     except Exception as e:
         logger.warning(f"Could not read {path}: {e}")
-        return {}
+        return UnavailableHoldings()

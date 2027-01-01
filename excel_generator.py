@@ -116,8 +116,11 @@ class ExcelReportGenerator:
         logger.info(f"Generating Excel report: {output_filename}")
 
         wb = Workbook()
+        self._planned_symbols = set()
+        self._position_label = "Check Action Plan"
+        self._plan_holdings = None
 
-        # Final tab order: Action Plan, Compounders, Signals, Holdings, Sector Trends,
+        # Final tab order: Action Plan, Signal Research, Compounders, Signals, Holdings, Sector Trends,
         # Sector 52W Highs, Results, Shortlist, Turnaround, Report, Daily Bands,
         # Sector Analysis, PEAD, Guide (several are inserted by position later).
         ws_shortlist = wb.active
@@ -294,6 +297,17 @@ class ExcelReportGenerator:
             logger.warning(f"Action Plan sheet skipped: {e}")
             import traceback; traceback.print_exc()
 
+        # Independent ranking. It never changes the Action Plan or trade sizing.
+        research_snapshot = None
+        if sa["enabled"] and self.config.get("signal_research", {}).get("enabled", True):
+            try:
+                import research_sheet
+                research_snapshot = research_sheet.build(self, wb, ticker_data_dict, results, benchmark_df)
+            except Exception as e:
+                if "Signal Research" in wb.sheetnames:
+                    del wb["Signal Research"]
+                logger.warning(f"Signal Research skipped: {e}")
+
         # PEAD — optional, self-contained module. Delete this block (and pead.py)
         # to detach it; a failure here must never lose the rest of the report.
         try:
@@ -328,6 +342,11 @@ class ExcelReportGenerator:
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
+        if research_snapshot is not None and self.config.get("signal_research", {}).get("save_snapshots", True):
+            try:
+                research_sheet.snapshot(*research_snapshot, self.config)
+            except (OSError, ValueError, TypeError) as e:
+                logger.warning(f"Research snapshot unavailable: {e}")
         logger.info(f"Report saved: {output_filename}")
         return output_filename
 

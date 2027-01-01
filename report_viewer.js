@@ -128,6 +128,9 @@ function renderTabs() {
 
 async function loadSheet(name, canReload = true) {
   const id = ++requestId;
+  const planOnly = document.getElementById("plan-only");
+  planOnly.checked = false;
+  document.getElementById("plan-control").hidden = true;
   state.currentSheet = name;
   state.page = 0;
   state.sortColumn = null;
@@ -147,6 +150,7 @@ async function loadSheet(name, canReload = true) {
     state.columnFormats = payload.columnFormats;
     state.headerRow = payload.headerRow;
     state.headerCandidates = payload.headerCandidates;
+    document.getElementById("plan-control").hidden = name !== "Signal Research";
     renderHeaderOptions();
     renderFilterOptions();
     updateRows();
@@ -188,7 +192,11 @@ function updateRows() {
   const query = elements.search.value.trim().toLocaleLowerCase();
   const filterIndex = elements.filterColumn.value === "" ? -1 : Number(elements.filterColumn.value);
   const filterValue = elements.filterValue.value.trim().toLocaleLowerCase();
+  const research = state.currentSheet === "Signal Research";
+  const planIndex = research && document.getElementById("plan-only").checked
+    ? state.rows.find(r => r.excelRow === 4)?.values.indexOf("Action Plan") : -1;
   let rows = state.rows.filter((row) => {
+    if (planIndex >= 0 && row.values[planIndex] !== "In plan") return false;
     if (query && !row.values.some((value) => String(value ?? "").toLocaleLowerCase().includes(query))) {
       return false;
     }
@@ -303,6 +311,10 @@ async function loadReport(preferred = null, canReload = true) {
   }
 }
 
+document.getElementById("plan-only").addEventListener("change", () => {
+  state.page = 0;
+  updateRows();
+});
 elements.search.addEventListener("input", () => {
   state.page = 0;
   updateRows();
@@ -330,6 +342,7 @@ elements.next.addEventListener("click", () => {
 });
 elements.reload.addEventListener("click", () => loadReport(state.currentSheet));
 elements.clear.addEventListener("click", () => {
+  document.getElementById("plan-only").checked = false;
   elements.search.value = "";
   elements.filterValue.value = "";
   elements.filterColumn.value = "";

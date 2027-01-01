@@ -12,6 +12,8 @@ import pandas as pd
 
 from calculations import StockCalculator
 import stage_analysis as sa
+import signal_research as research
+from action_plan import position_limit
 
 
 HERE = Path(__file__).resolve().parent
@@ -223,13 +225,22 @@ def portfolio(fills, closes, benchmark, entries, cost, hold=13):
     return nav, estimated
 
 
-def weekly_positions(scored, exits, closes, benchmark, entries, cost, slots):
+def weekly_positions(scored, exits, closes, benchmark, entries, cost, slots, priority=None):
     """One position per symbol, next-session close, with a pre-set buy ceiling.
     Select orders using only information available on the decision day.
     Unlike the fixed-horizon study this cannot reject a gap down at the fill.
     """
     orders = scored[scored.signal.isin(["BUY", "ADD"]) & scored.signal_close.le(scored.limit)]
-    orders = orders.sort_values(["week", "rs_pct", "symbol"], ascending=[True, False, True])
+    # Both experiments share fills, sizing and exits. Only the ordering of
+    # candidates competing for a slot changes. Never sort on an outcome.
+    if priority is not None:
+        orders = orders.assign(points=priority.reindex(orders.index))
+        if orders.points.isna().any():
+            raise ValueError("Missing research score for a weekly order")
+        orders = orders.sort_values(["week", "points", "rs_pct", "symbol"],
+                                    ascending=[True, False, False, True])
+    else:
+        orders = orders.sort_values(["week", "rs_pct", "symbol"], ascending=[True, False, True])
     baskets = {w: list(g.itertuples()) for w, g in orders.groupby("week")}
     decision = {date: week for week, date in entries.dropna().items()}
     cash, positions, pending, trades, history = 1., {}, set(), [], []
@@ -291,6 +302,8 @@ def run(args):
         raise ValueError("This replay requires enabled weekly stage analysis and weekly RS")
     if not 0 <= args.cost_bps < 10000:
         raise ValueError("Invalid one-way cost in basis points")
+    if args.slots is None:
+        args.slots = position_limit(config)
     if args.slots < 1:
         raise ValueError("Need at least one position slot")
     cost = args.cost_bps / 10000
@@ -317,6 +330,8 @@ def run(args):
     orders = schedule(weeks, sessions)
     calc = StockCalculator(config)
     prices, eligible, events, audit, exits = {}, {}, [], [], {}
+    volumes, deliveries, peer_prices = {}, {}, {}
+    study = research.settings(config)["enabled"] and not args.no_research
     for symbol, raw in read_prices(args.cache, args.prices):
         if not str(symbol).strip():
             raise ValueError("Blank stock symbol")
@@ -327,13 +342,21 @@ def run(args):
             audit.append(dict(symbol=symbol, sessions=0, outside_index=outside))
             continue
         df["traded_quantity"] = pd.to_numeric(df.traded_quantity, errors="coerce")
+        if "delivery_quantity" in df:
+            df["delivery_quantity"] = pd.to_numeric(df.delivery_quantity, errors="coerce")
         if args.adjusted:
             df["adj_factor"] = 1.
             df["corp_action_unresolved"] = "No"
         else:
             df = calc.apply_corporate_actions(df, symbol)
         triggers, pool = replay(symbol, df, market, weeks, cfg, holidays, start, exits)
-        prices[symbol] = df.set_index("date").close
+        daily = df.set_index("date")
+        prices[symbol] = daily.close
+        if study:
+            peer_prices[symbol] = daily.close.where(daily.corp_action_unresolved.ne("Yes"))
+            volumes[symbol] = daily.traded_quantity
+            if "delivery_quantity" in daily:
+                deliveries[symbol] = daily.delivery_quantity
         eligible[symbol] = pool
         events.extend(triggers)
         audit.append(dict(symbol=symbol, sessions=len(df), outside_index=outside,
@@ -352,6 +375,29 @@ def run(args):
                                          orders[valid_weeks], cost, args.slots)
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
+    if study:
+        v = pd.DataFrame(volumes, index=sessions)
+        d = pd.DataFrame(deliveries, index=sessions, columns=closes.columns, dtype=float)
+        study_closes = pd.DataFrame(peer_prices, index=sessions)
+        points = research.run_study(scored, study_closes, v, d, benchmark, config, args, HORIZONS)
+        ranked_nav, ranked_trades = weekly_positions(
+            scored, exits, closes, benchmark, orders[valid_weeks], cost, args.slots, priority=points)
+        ranked_nav.to_csv(out / "research_portfolio.csv", index=False, float_format="%.8f")
+        ranked_trades.to_csv(out / "research_trades.csv", index=False, float_format="%.8f")
+        comparison = {
+            "slots": args.slots,
+            "baseline_return_pct": 100*(positions.nav.iat[-1] - 1),
+            "ranked_return_pct": 100*(ranked_nav.nav.iat[-1] - 1),
+            "ranked_minus_baseline_pp": 100*(ranked_nav.nav.iat[-1] - positions.nav.iat[-1]),
+            "baseline_drawdown_pct": positions.drawdown_pct.min(),
+            "ranked_drawdown_pct": ranked_nav.drawdown_pct.min(),
+            "baseline_entries": len(trades), "ranked_entries": len(ranked_trades),
+            "ranked_open": int(ranked_nav.held.iat[-1]),
+            "ranked_mean_exposure_pct": 100*(1 - ranked_nav.cash/ranked_nav.nav).mean(),
+        }
+        (out / "research_portfolio.json").write_text(
+            json.dumps(comparison, allow_nan=False, indent=2), encoding="utf-8")
+        print(f"Ranked portfolio vs RS: {comparison['ranked_minus_baseline_pp']:+.2f} pp cumulative")
     for filename, data in [
         ("coverage", pd.DataFrame(audit)), ("events", scored),
         ("all_triggers", summarize(scored)), ("entries", summarize(filled)),
@@ -395,8 +441,12 @@ def main():
     parser.add_argument("--cache", type=Path, default=HERE / "data_cache")
     parser.add_argument("--prices", type=Path, help="CSV with symbol,date,close,traded_quantity")
     parser.add_argument("--benchmark", type=Path, help="CSV with date,close and optional index")
+    parser.add_argument("--sectors", type=Path, help="CSV with symbol,known_from,sector")
+    parser.add_argument("--filings", type=Path, help="Quarterly cache JSON or dated filing CSV")
+    parser.add_argument("--split", help="Optional first date of the later comparison period")
+    parser.add_argument("--no-research", action="store_true", help="Run only the technical baseline")
     parser.add_argument("--adjusted", action="store_true", help="Prices and volumes already split adjusted")
-    parser.add_argument("--slots", type=int, default=25, help="Maximum concurrent weekly positions")
+    parser.add_argument("--slots", type=int, help="Override action_plan.max_positions for this simulation")
     parser.add_argument("--cost-bps", type=float, default=10., help="Illustrative cost per side")
     parser.add_argument("--start", help="Earliest signal date (earlier rows warm up the indicators)")
     parser.add_argument("--end", help="Last allowed observation, inclusive")

@@ -16,7 +16,7 @@ Adds two sheets to every report:
       the weekly routine and the rules, so the workbook can be used without any
       other document.
 
-Settings (config.json → "action_plan"): risk_per_trade_inr, max_rows.
+Settings (config.json → "action_plan"): max_positions, risk_per_trade_inr, max_rows.
 This module only READS results computed elsewhere; it never changes them.
 """
 
@@ -37,6 +37,7 @@ DEFAULTS = {
     "risk_per_trade_inr": 10000,    # rupees you accept losing if a new trade's stop is hit
     "max_position_inr": 200000,     # never suggest a position bigger than this
     "min_stop_pct": 4.0,            # stops closer than this get hit by normal noise: widen to it
+    "max_positions": 12,           # including current holdings
     "max_rows": 25,
     # Catch-up: if the previous report is older than this many days, list every trigger
     # that fired in between (so a missed SELL/BUY is not silently buried in 'Last Trigger').
@@ -67,6 +68,13 @@ def _cfg(config):
     c = dict(DEFAULTS)
     c.update((config or {}).get("action_plan", {}) or {})
     return c
+
+
+def position_limit(config):
+    limit = _cfg(config)["max_positions"]
+    if type(limit) is not int or limit < 1:
+        raise ValueError("action_plan.max_positions must be a positive integer")
+    return limit
 
 
 def _parse_date(v):
@@ -303,9 +311,56 @@ def build_action_plan(g, wb, ticker_data, results, regime):
     # ── ★ VERY IMPORTANT BUY (compounder + weekly trigger) ──
     vib = getattr(g, "_vib", None) or []
     vib = [x for x in vib if x["t"] not in holdings]
+    stars = {x["t"] for x in vib}
+    limit = position_limit(g.config)
+    confirmed = getattr(holdings, "available", True)
+    free = max(0, limit - len(holdings)) if confirmed else 0
+    if not confirmed:
+        capacity = f"Position limit {limit}  |  Verify holdings.csv before sizing new positions"
+    else:
+        capacity = f"Positions held {len(holdings)} / {limit}  |  Available slots {free}"
+        if free == 0:
+            capacity += "  |  Watch only until a holding is closed"
+    g._position_label = capacity
+    g._plan_holdings = holdings
+    ws.cell(5, 1, capacity).font = _B
+    ws.cell(5, 1).fill = GOOD if free else WARN
+
+    cands = []
+    min_adv = sa.get("min_adv_crore", 3)
+    block_weak = bool((g.config.get("fundamentals") or {}).get("block_weak"))
+    on_hold = []           # last week's BUY/ADD that has slipped back below the line this week
+    for t, r in results.items():
+        if r["action"] not in ("BUY", "ADD") or t in stale or t in holdings:
+            continue
+        if pd.isna(r.get("adv_cr")) or r["adv_cr"] < min_adv:
+            continue                                   # too illiquid (same filter as Signals)
+        q = g._quality(t)[0]
+        if block_weak and q == "WEAK":
+            continue
+        if entry_status(r, ext_max)[0] != "valid":
+            on_hold.append(t)
+            continue
+        m = qr.get(t)
+        checks = candidate_checks(r, sec_sig.get(sector_of(t)), q, (m or {}).get("verdict"),
+                                  regime, vol_x, ext_max)
+        passed = sum(1 for _, ok in checks if ok)
+        cands.append((passed, r["rs"] if pd.notna(r["rs"]) else -9, t, r, checks, q, m))
+    # One budget across the featured and regular lists. A holding awaiting
+    # sale still uses a slot. The research score never allocates real slots.
+    cands.sort(key=lambda x: (x[2] not in stars, -x[0], -x[1], x[2]))
+    selected = [x for x in cands if entry_levels(x[3], c, ext_max)[3] > 0]
+    selected = selected[:min(free, c["max_rows"])]
+    planned = g._planned_symbols = {x[2] for x in selected}
+    watch_count = len(cands) - len(selected)
+    cands = selected
+    vib = [x for x in vib if x["t"] in planned]
     row = _section(ws, row, "★ VERY IMPORTANT BUY — consistent 15%+ compounders with this week's BUY/ADD "
                             "(details: 'Compounders' sheet)")
-    if not vib:
+    if not free:
+        ws.cell(row=row, column=1, value="No available position slots. Technical signals remain on the research sheets.").font = _IT
+        row += 2
+    elif not vib:
         ws.cell(row=row, column=1, value=(
             "None this week. That's normal: it needs a compounder (revenue & profit up ≥15% YoY in each of "
             "the last 3 quarters) AND a fresh weekly BUY/ADD in the buy zone. Names waiting for a trigger are "
@@ -367,6 +422,9 @@ def build_action_plan(g, wb, ticker_data, results, regime):
                 fill = {"valid": GOOD, "hold": WARN, "missed": WARN, "invalid": GREY}[state]
                 if held:
                     now = "You hold it. " + now
+                elif state == "valid":
+                    now = "Watch only. " + now
+                    fill = WARN
             else:
                 now = f"You hold it: today's action {today}"
                 fill = BAD if today == "SELL" else WARN
@@ -395,8 +453,8 @@ def build_action_plan(g, wb, ticker_data, results, regime):
     # ── 1. Holdings ──
     row = _section(ws, row, "1. YOUR HOLDINGS — what to do with each position")
     if not holdings:
-        ws.cell(row=row, column=1, value="No holdings.csv found. List your positions there "
-                                         "(symbol,buy_price,qty) to see this section.").font = _IT
+        ws.cell(row=row, column=1, value="No current holdings." if confirmed else
+                "Holdings unavailable. Check holdings.csv before considering new entries.").font = _IT
         row += 2
     else:
         row = _header(ws, row, ["STOCK", "Do this", "Exit if a WEEK closes below ₹", "Close", "Room to exit %",
@@ -448,30 +506,12 @@ def build_action_plan(g, wb, ticker_data, results, regime):
     # ── 2. New buy candidates ──
     row = _section(ws, row, f"2. NEW BUY CANDIDATES — this week's BUY/ADD triggers, best first "
                             f"(Qty at buy limit, target ₹{c['risk_per_trade_inr']:,} loss if the stop is hit)")
-    cands = []
-    min_adv = sa.get("min_adv_crore", 3)
-    block_weak = bool((g.config.get("fundamentals") or {}).get("block_weak"))
-    on_hold = []           # last week's BUY/ADD that has slipped back below the line this week
-    for t, r in results.items():
-        if r["action"] not in ("BUY", "ADD") or t in stale or t in holdings:
-            continue
-        if pd.isna(r.get("adv_cr")) or r["adv_cr"] < min_adv:
-            continue                                   # too illiquid (same filter as Signals)
-        q = g._quality(t)[0]
-        if block_weak and q == "WEAK":
-            continue
-        if entry_status(r, ext_max)[0] != "valid":
-            on_hold.append(t)
-            continue
-        m = qr.get(t)
-        checks = candidate_checks(r, sec_sig.get(sector_of(t)), q, (m or {}).get("verdict"),
-                                  regime, vol_x, ext_max)
-        passed = sum(1 for _, ok in checks if ok)
-        cands.append((passed, r["rs"] if pd.notna(r["rs"]) else -9, t, r, checks, q, m))
-    cands.sort(key=lambda x: (-x[0], -x[1]))
+    if watch_count:
+        ws.cell(row=row, column=1, value=(
+            f"{watch_count} additional candidate(s) for research only. Check Signal Research or Signals.")).font = _IT
+        row += 1
     if not cands:
-        ws.cell(row=row, column=1, value="No eligible new entries right now. That's normal; the method waits "
-                                         "for set-ups. See section 3.").font = _IT
+        ws.cell(row=row, column=1, value="No new entries to size. Review the capacity banner and watch list.").font = _IT
         row += 2
     else:
         row = _header(ws, row, ["STOCK", "Sector", "Action", "Checks (of 7)", "Failed or unknown",
@@ -593,7 +633,7 @@ def build_action_plan(g, wb, ticker_data, results, regime):
                                       "line, and don't fight a falling market.")).font = _B
     for j, w in enumerate([14, 40, 16, 12, 22, 12, 11, 12, 12, 12, 44, 10, 10], 1):
         ws.column_dimensions[get_column_letter(j)].width = w
-    ws.freeze_panes = "A5"
+    ws.freeze_panes = "A6"
     ws.sheet_properties.tabColor = "1F4E79"
 
 
@@ -655,6 +695,10 @@ GUIDE = [
     ("STALE", "Price data is old (suspended, renamed, delisted). Ignore."),
     ("THE SHEETS", None),
     ("Action Plan", "What to do now (this summary)."),
+    ("Available slots", "The cap counts all distinct open stocks, including pending exits. Featured entries "
+                        "also appear in section 2 and count once. Extra candidates stay on Signal Research."),
+    ("Signal Research", "Ranks eligible BUY and ADD separately by growth acceleration, delivery demand and "
+                        "sector leadership. Unknown earns no point. Use Known to check coverage. Research only."),
     ("Compounders", "Companies growing revenue and profit ≥15% YoY in each of the last 3 quarters; ★ VERY IMPORTANT "
                     "BUY when one also triggers a weekly BUY/ADD. 'WAIT FOR TRIGGER' = compounder in an uptrend."),
     ("Signals", "Every stock's weekly stage, RS and action. 'If wk closed today' is a mid-week preview."),

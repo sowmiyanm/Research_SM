@@ -135,6 +135,7 @@ class Decisions(unittest.TestCase):
 
     def test_weak_quality_block_precedes_every_sheet(self):
         self.config["fundamentals"]["block_weak"] = True
+        self.config["signal_research"]["save_snapshots"] = False
         g = ExcelReportGenerator(self.config)
         frame = self.stock.assign(stage="Stage 3")
         captured = {}
@@ -268,6 +269,13 @@ class Replay(unittest.TestCase):
         self.assertTrue(trades.empty)
         self.assertIn("exit_date", trades.columns)
         self.assertTrue(nav.nav.eq(1).all())
+        nav, trades = bt.weekly_positions(rows, {}, prices, pd.Series(100., index=days),
+                                          orders, .001, 1, priority=pd.Series([0, 2]))
+        self.assertEqual(trades.symbol.tolist(), ["SECOND"])
+        self.assertEqual(nav.held.max(), 1)
+        with self.assertRaisesRegex(ValueError, "Missing research score"):
+            bt.weekly_positions(rows, {}, prices, pd.Series(100., index=days),
+                                orders, .001, 1, priority=pd.Series([0]))
 
     def test_duplicates_fail_loudly(self):
         _, b = sample()

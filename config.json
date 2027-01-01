@@ -87,11 +87,21 @@
     "_comment": "compounders.py -> 'Compounders' sheet + '★ VERY IMPORTANT BUY' at the top of the Action Plan. Compounder = revenue AND profit up >= min_rev_yoy / min_pat_yoy % vs the same quarter last year in EACH of the last `quarters` quarters. VIB = compounder + this week's BUY/ADD + RS>0 + inside the buy zone. History of flags: data_cache/compounder_history.json."
   },
   "action_plan": {
+    "max_positions": 12,
     "risk_per_trade_inr": 10000,
     "max_position_inr": 200000,
     "min_stop_pct": 4.0,
     "max_rows": 25,
-    "_comment": "action_plan.py -> 'Action Plan' (first sheet) and 'Guide' (last sheet). Qty for new buys = risk_per_trade_inr / (price - stop), capped at max_position_inr. Set these to match your own capital and risk tolerance."
+    "_comment": "action_plan.py -> 'Action Plan' (first sheet) and 'Guide' (last sheet). max_positions caps distinct holdings and sets the default weekly backtest size. max_rows only controls display. Qty for new buys = risk_per_trade_inr / (price - stop), capped at max_position_inr. Set these to match your own capital and risk tolerance."
+  },
+  "signal_research": {
+    "enabled": true,
+    "max_quarter_age_days": 185,
+    "delivery_multiple": 1.25,
+    "min_peer_count": 4,
+    "min_peer_breadth_pct": 60,
+    "save_snapshots": true,
+    "_comment": "Research sheet and offline comparisons only. No impact on orders or Action Plan eligibility. See docs/SIGNAL_RESEARCH.md."
   },
   "quarterly_results": {
     "enabled": true,

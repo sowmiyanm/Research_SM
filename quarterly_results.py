@@ -479,15 +479,25 @@ def _opm(f):
     return op / f["revenue"] * 100
 
 
-def summarize(tickers=None, config=None, cache_path=CACHE_PATH):
-    """{ticker: metrics} from the cache (no network)."""
+def summarize(tickers=None, config=None, cache_path=CACHE_PATH, *, as_of=None, cache=None):
+    """Summarize the cache. Historical runs use only earlier broadcast days (IST).
+
+    Filter before choosing revisions, deriving quarterly figures or computing
+    reference sizes. A date-only or after-market filing cannot enter that day's
+    decision. The original latest-report mode remains available without as_of.
+    """
     c = _cfg(config)
-    cache = load_cache(cache_path)
+    if cache is None:
+        cache = load_cache(cache_path)
+    cutoff = datetime.fromisoformat(str(as_of)[:10]) if as_of is not None else None
     out = {}
-    for sym, ent in cache["tickers"].items():
-        if tickers is not None and sym not in tickers:
-            continue
-        best = _choose(ent.get("filings", []))
+    symbols = cache["tickers"] if tickers is None else tickers
+    for sym in symbols:
+        ent = cache["tickers"].get(sym, {})
+        filings = ent.get("filings", [])
+        if cutoff is not None:
+            filings = [f for f in filings if f.get("bc") and f["qe"] < f["bc"][:10] < cutoff.date().isoformat()]
+        best = _choose(filings)
         qes = sorted({k[0] for k in best}, reverse=True)
         if not qes:
             continue
@@ -586,7 +596,7 @@ def summarize(tickers=None, config=None, cache_path=CACHE_PATH):
         # Latest quarter = newest one whose figures we actually have (a failed download of
         # the newest filing must not make the whole company disappear).
         L = next((q for q in qes if fig(q, "C") or fig(q, "S")), None)
-        if L is None:
+        if L is None or (cutoff is not None and L != qes[0]):
             continue
         Ld = datetime.strptime(L, "%Y-%m-%d")
         P, Y, PY = (_shift_q(Ld, n).strftime("%Y-%m-%d") for n in (-1, -4, -5))
@@ -608,7 +618,7 @@ def summarize(tickers=None, config=None, cache_path=CACHE_PATH):
         g = lambda k, a, b: _g((a or {}).get(k), (b or {}).get(k))
         m = {
             "qe": L, "label": fy_label(Ld, fy_start), "basis": "Consolidated" if basis == "C" else "Standalone",
-            "result_dt": bc, "days_since": (datetime.now() - bc).days,
+            "result_dt": bc, "days_since": ((cutoff or datetime.now()) - bc).days,
             "audited": fl.get("audited", ""),
             "revenue": cur.get("revenue"), "pat": cur.get("pat"), "eps": cur.get("eps"),
             "opm": _opm(cur), "opm_ly": _opm(ya),
@@ -616,6 +626,7 @@ def summarize(tickers=None, config=None, cache_path=CACHE_PATH):
             "pat_yoy": g("pat", cur, ya), "pat_qoq": g("pat", cur, prv),
             "eps_yoy": g("eps", cur, ya),
             "prev_pat_yoy": g("pat", prv, pya),
+            "prev_rev_yoy": g("revenue", prv, pya),
             "loss": cur.get("pat") is not None and cur["pat"] < 0,
             # back to profit, and a real one: at least 1% of revenue (not a rounding-level ₹0 cr)
             "turnaround": ((cur.get("pat") or 0) > 0.01 * abs(cur.get("revenue") or cur.get("income") or 0)

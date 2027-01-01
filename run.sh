@@ -7,10 +7,11 @@
 cd "$(dirname "$0")"
 PY=.venv/bin/python; [ -x "$PY" ] || PY=$(command -v python3 || command -v python)
 case "${1:-daily}" in
+  viewer) "$PY" web_viewer.py ;;
   daily)   "$PY" main.py ;;
   monthly) "$PY" main.py --mode monthly ;;
   results) "$PY" quarterly_results.py --backfill --force && "$PY" quarterly_results.py --repair ;;
   backtest) shift; "$PY" backtest.py "$@" ;;
   doctor)  "$PY" doctor.py --online ;;
-  *) echo "usage: bash run.sh [daily|monthly|results|doctor|backtest]"; exit 1 ;;
+  *) echo "usage: bash run.sh [daily|monthly|results|doctor|viewer|backtest]"; exit 1 ;;
 esac

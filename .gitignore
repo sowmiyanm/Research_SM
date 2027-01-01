@@ -26,3 +26,8 @@ stock_screener.log
 
 # Generated offline backtest reports
 /backtest_output/
+
+# Local dated research inputs and snapshots
+/data_cache/research_snapshots/
+/data_cache/sector_history.csv
+/data_cache/filings.csv

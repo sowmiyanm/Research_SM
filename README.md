@@ -19,6 +19,7 @@
 > | One-time setup | double-click `setup.bat` | `bash setup.sh` |
 > | First data download | `run.bat monthly`, then `run.bat results` | `bash run.sh monthly`, then `bash run.sh results` |
 > | **Every weekday evening** | `run.bat` | `bash run.sh` |
+> | Browse latest Excel report | `run.bat viewer` | `bash run.sh viewer` |
 > | [Offline backtest](docs/BACKTEST.md) | `run.bat backtest` | `bash run.sh backtest` |
 > | Health check | `run.bat doctor` | `bash run.sh doctor` |
 >
@@ -34,6 +35,15 @@
 > troubleshooting). When anything looks wrong, run `bash run.sh doctor` (Windows: `run.bat doctor`) first.
 
 ---
+
+## Review weekly signals
+
+Open **Signal Research** (second tab) in Excel or on the [local viewer](http://127.0.0.1:8766/).
+Select **In plan** to focus on candidates that fit the available slots. Compare
+the latest close with the ceiling and check which of Growth, Delivery and Sector
+lead passed. **Unknown** means evidence is missing. Use Action Plan for holdings
+and exits. The viewer reads the last generated workbook. Regenerate it before
+reloading to see new data. [Scoring and exposure details](docs/SIGNAL_RESEARCH.md).
 
 ## Contents
 
@@ -928,7 +938,7 @@ To browse every sheet in the latest generated report without changing the workbo
 other data files, run this from the `Research_SM` folder:
 
 ```powershell
-.\.venv\Scripts\python.exe web_viewer.py
+run.bat viewer  # Mac/Linux: bash run.sh viewer
 ```
 
 It opens a read-only page at `http://127.0.0.1:8766/` with worksheet tabs, global search,
@@ -1169,6 +1179,7 @@ You don't need to touch these. The ones a user might want:
 | `pead.enabled` | `true` | Turn the PEAD sheet off/on |
 | `holdings_file` | `"holdings.csv"` | Where your holdings list lives |
 | `action_plan.risk_per_trade_inr` | 10000 | **Set to your own risk.** Rupees you accept losing if a new trade's stop is hit; drives the suggested Qty |
+| `action_plan.max_positions` | 12 | Maximum distinct positions including holdings |
 | `action_plan.max_position_inr` | 200000 | **Set to your own limit.** Largest position the Action Plan will suggest |
 | `action_plan.min_stop_pct` | 4 | Stops closer than this % are widened (very tight stops get hit by normal noise) |
 
