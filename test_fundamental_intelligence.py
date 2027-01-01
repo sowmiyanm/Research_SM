@@ -114,26 +114,59 @@ class FilingResearch(unittest.TestCase):
 
 
 
-def stream_lines(result, reason='stop'):
-    content = json.dumps(result)
-    midpoint = len(content) // 2
-    packets = [{'message': {'content': content[:midpoint]}, 'done': False},
-               {'message': {'content': content[midpoint:]}, 'done': False},
-               {'message': {'content': ''}, 'done': True, 'done_reason': reason}]
-    return [json.dumps(packet).encode('utf-8') for packet in packets]
+def completion(result, reason='stop'):
+    return {'choices': [{'message': {'content': json.dumps(result)}, 'finish_reason': reason}],
+            'usage': {'prompt_tokens': 100, 'completion_tokens': 40, 'total_tokens': 140}}
+
+
+def successful_response(response, packet):
+    response.status_code = 200
+    response.json.return_value = packet
+    return response
 
 
 class InferenceResilience(unittest.TestCase):
+    @patch.dict('os.environ', {'GROQ_API_KEY': 'fixture-secret'})
     @patch('requests.post')
-    def test_stream_requires_final_completion_and_rejects_truncation(self, post):
-        response = post.return_value
-        response.iter_lines.return_value = stream_lines({'insights': [INSIGHT]})[:-1]
-        with self.assertRaisesRegex(ValueError, 'before completion'):
-            fi.ollama_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
-        response.iter_lines.return_value = stream_lines({'insights': [INSIGHT]}, 'length')
+    def test_cloud_requires_successful_completion_and_rejects_truncation(self, post):
+        response = successful_response(post.return_value, completion({'insights': [INSIGHT]}, None))
+        with self.assertRaisesRegex(ValueError, 'without successful completion'):
+            fi.cloud_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
+        response.json.return_value = completion({'insights': [INSIGHT]}, 'length')
         with self.assertRaisesRegex(ValueError, 'token limit'):
-            fi.ollama_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
-        self.assertEqual(response.close.call_count, 2)
+            fi.cloud_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
+        response.json.return_value = completion({'insights': [INSIGHT]})
+        self.assertEqual(fi.cloud_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})['_usage']['total_tokens'], 140)
+        self.assertEqual(response.close.call_count, 3)
+
+    @patch.dict('os.environ', {'GROQ_API_KEY': 'fixture-secret'})
+    @patch('time.sleep')
+    @patch('requests.post')
+    def test_rate_limit_retry_and_quota_stop(self, post, sleep):
+        first = Mock(status_code=429, headers={'Retry-After': '2'})
+        second = successful_response(Mock(), completion({'insights': [INSIGHT]}))
+        post.side_effect = [first, second]
+        fi.cloud_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
+        sleep.assert_called_once_with(2)
+        post.side_effect = None
+        post.return_value = Mock(status_code=429, headers={'Retry-After': '3600'})
+        with self.assertRaisesRegex(fi.CloudUnavailable, 'quota'):
+            fi.cloud_call('fixture', 'TEST', 'Concall transcript', {1: TEXT})
+        self.assertEqual(post.call_count, 3)
+
+    def test_quota_stops_batch_without_erasing_pdf(self):
+        with tempfile.TemporaryDirectory() as td:
+            data=fi.read_cache(td); ex=Mock()
+            for source in (DOC, dict(DOC, symbol='OTHER')):
+                data['documents'][fi.document_key(source)]={**source,'status':'Pending download'}
+            ex.download.return_value=(fixture_pdf_bytes,DOC['url'])
+            with patch.object(fi,'analyze',side_effect=fi.CloudUnavailable('quota')) as a:
+                with self.assertRaises(fi.CloudUnavailable):
+                    fi.process(data,ex,['TEST','OTHER'],'fixture',td,date(2026,1,1),10)
+                self.assertEqual(a.call_count,1)
+            self.assertEqual(ex.download.call_count,1)
+            cached = fi.read_cache(td)
+            self.assertTrue(any(d['status']=='Downloaded; analysis pending' for d in cached['documents'].values()))
 
     def test_resume_completed_chunks_after_timeout(self):
         # Two distinct pages; force separate chunks by exceeding the character budget.
@@ -141,22 +174,23 @@ class InferenceResilience(unittest.TestCase):
         settings = fi.inference_settings({'intelligence': {'inference': {'chunk_chars':1000}}})
         doc = dict(DOC, sha256='fixture-content')
         with tempfile.TemporaryDirectory() as td, patch.object(fi, 'pdf_pages', return_value=pages):
-            first = Mock(side_effect=[{'insights':[INSIGHT]}, TimeoutError('read timed out')])
+            first = Mock(side_effect=[{'insights':[INSIGHT], '_usage': {'total_tokens': 140}}, TimeoutError('read timed out')])
             with self.assertRaisesRegex(RuntimeError, 'chunk 2/.*read timed out'):
                 fi.analyze(doc, Path(td)/'test.pdf', 'fixture', first, settings, td)
             self.assertEqual(first.call_count,2)
             self.assertEqual(len(list(Path(td).glob('*.json'))),1)
             # Changing only read timeout must reuse past completed work.
-            other_timeout = {**settings,'read_timeout_seconds':1200}
+            other_timeout = {**settings,'read_timeout_seconds':120}
             retry = Mock(return_value={'insights':[]})
             result = fi.analyze(doc, Path(td)/'test.pdf', 'fixture', retry, other_timeout, td)
             self.assertEqual(retry.call_count,result['chunk_count']-1)
             self.assertEqual(result['insights'],[INSIGHT])
+            self.assertEqual(result['usage']['total_tokens'],140)
             again = Mock(return_value={'insights':[]})
             fi.analyze(doc, Path(td)/'test.pdf', 'fixture', again, other_timeout, td)
             again.assert_not_called()
             # Generation changes must not reuse checkpoint output.
-            new_settings = {**other_timeout,'num_predict':1200}
+            new_settings = {**other_timeout,'max_completion_tokens':1200}
             changed = Mock(return_value={'insights':[]})
             fi.analyze(doc, Path(td)/'test.pdf', 'fixture', changed, new_settings, td)
             self.assertEqual(changed.call_count,result['chunk_count'])
@@ -170,7 +204,7 @@ class InferenceResilience(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.object(fi,'pdf_pages',return_value=pages):
             data=fi.read_cache(td);ex=Mock();ex.download.return_value=(fixture_pdf_bytes,DOC['url'])
             data['documents'][fi.document_key(DOC)]={**DOC,'status':'Pending download'}
-            with patch.object(fi,'ollama_call',return_value={'insights':[INSIGHT]}) as call:
+            with patch.object(fi,'cloud_call',return_value={'insights':[INSIGHT]}) as call:
                 fi.process(data,ex,['TEST'],'fixture',td,date(2026,1,1),1,settings=settings,max_chunks=1)
                 self.assertEqual(call.call_count,1)
                 self.assertFalse(data['analyses'])
@@ -183,11 +217,11 @@ class InferenceResilience(unittest.TestCase):
                 self.assertEqual(ex.download.call_count,1)
 
     def test_config_validates_sensible_ranges(self):
-        self.assertEqual(fi.inference_settings()['read_timeout_seconds'],900)
+        self.assertEqual(fi.inference_settings()['read_timeout_seconds'],90)
         with self.assertRaisesRegex(ValueError,'chunk_chars'):
             fi.inference_settings({'intelligence':{'inference':{'chunk_chars':500}}})
-        with self.assertRaisesRegex(ValueError,'smaller than num_ctx'):
-            fi.inference_settings({'intelligence':{'inference':{'num_ctx':2048,'num_predict':2048}}})
+        with self.assertRaisesRegex(ValueError,'max_completion_tokens'):
+            fi.inference_settings({'intelligence':{'inference':{'max_completion_tokens':128}}})
 
     def test_duplicate_failure_not_retried_in_same_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -204,43 +238,87 @@ class InferenceResilience(unittest.TestCase):
 class ModelConfiguration(unittest.TestCase):
     def test_default_config_and_override(self):
         config = json.loads((fi.HERE / 'config.json').read_text(encoding='utf-8'))
-        self.assertEqual(fi.configured_model({}), 'qwen3:4b')
-        self.assertEqual(fi.configured_model(config), 'qwen3:4b')
-        self.assertEqual(fi.configured_model({'intelligence': {'model': 'other:7b'}}), 'other:7b')
-        self.assertEqual(fi.configured_model(config, 'other:7b'), 'other:7b')
+        self.assertEqual(fi.configured_model({}), 'openai/gpt-oss-120b')
+        self.assertEqual(fi.configured_model(config), 'openai/gpt-oss-120b')
+        self.assertEqual(fi.configured_model({'intelligence': {'model': 'openai/gpt-oss-20b'}}), 'openai/gpt-oss-20b')
+        self.assertEqual(fi.configured_model(config, 'openai/gpt-oss-20b'), 'openai/gpt-oss-20b')
         with self.assertRaises(ValueError):
             fi.configured_model(config, ' ')
 
+    @patch.dict('os.environ', {'GROQ_API_KEY': 'fixture-secret'})
     @patch('requests.post')
     @patch('requests.get')
-    def test_check_model_uses_selected_tag_and_real_request_format(self, get, post):
-        get.return_value.json.return_value = {'models': [{'name': 'other:7b'}]}
+    def test_check_model_uses_selected_model_and_real_request_format(self, get, post):
+        successful_response(get.return_value, {'data': [{'id': 'openai/gpt-oss-20b'}]})
         evidence = dict(INSIGHT, topic='Revenue/profit guidance',
                         quote='We expect revenue growth of 12 percent in FY27.')
-        post.return_value.iter_lines.return_value = stream_lines({'insights': [evidence]})
+        successful_response(post.return_value, completion({'insights': [evidence]}))
         with patch.object(fi, 'read_cache') as cache, patch.object(fi, 'discover') as discover:
-            self.assertEqual(fi.main(['--model', 'other:7b', '--check-model']), 0)
+            self.assertEqual(fi.main(['--model', 'openai/gpt-oss-20b', '--check-model']), 0)
             cache.assert_not_called()
             discover.assert_not_called()
-        get.assert_called_once_with(fi.OLLAMA_URL + '/api/tags', timeout=5)
-        self.assertEqual(post.call_args.args[0], fi.OLLAMA_URL + '/api/chat')
+        self.assertEqual(get.call_args.args[0], fi.GROQ_URL + '/models')
+        self.assertEqual(post.call_args.args[0], fi.GROQ_URL + '/chat/completions')
         payload = post.call_args.kwargs['json']
-        self.assertEqual(payload['model'], 'other:7b')
-        self.assertEqual(payload['format'], fi.SCHEMA)
-        self.assertTrue(payload['stream'])
-        self.assertTrue(post.call_args.kwargs['stream'])
-        self.assertEqual(post.call_args.kwargs['timeout'], (10, 900))
-        self.assertEqual(payload['options']['num_ctx'], 4096)
+        self.assertEqual(payload['model'], 'openai/gpt-oss-20b')
+        self.assertEqual(payload['response_format']['json_schema']['schema'], fi.SCHEMA)
+        self.assertTrue(payload['response_format']['json_schema']['strict'])
+        self.assertFalse(payload['stream'])
+        self.assertFalse(post.call_args.kwargs['allow_redirects'])
+        self.assertEqual(post.call_args.kwargs['headers']['Authorization'], 'Bearer fixture-secret')
+        self.assertEqual(post.call_args.kwargs['timeout'], (10, 90))
+        self.assertEqual(payload['max_completion_tokens'], 2048)
+        self.assertNotIn('fixture-secret', json.dumps(payload))
 
+    @patch.dict('os.environ', {'GROQ_API_KEY': ''})
+    @patch('requests.post')
+    @patch('requests.get')
+    def test_missing_key_never_calls_cloud(self, get, post):
+        self.assertEqual(fi.main(['--check-model']), 1)
+        get.assert_not_called()
+        post.assert_not_called()
+
+    @patch.dict('os.environ', {'GROQ_API_KEY': 'fixture-secret'})
     @patch('requests.post')
     @patch('requests.get')
     def test_check_model_rejects_missing_or_invalid_outputs(self, get, post):
-        get.return_value.json.return_value = {'models': []}
+        successful_response(get.return_value, {'data': []})
         self.assertEqual(fi.main(['--check-model']), 1)
         post.assert_not_called()
-        get.return_value.json.return_value = {'models': [{'name': 'qwen3:4b'}]}
-        post.return_value.iter_lines.return_value = stream_lines({'insights': []})
+        successful_response(get.return_value, {'data': [{'id': fi.DEFAULT_MODEL}]})
+        successful_response(post.return_value, completion({'insights': []}))
         self.assertEqual(fi.main(['--check-model']), 1)
+
+    @patch.dict('os.environ', {'GROQ_API_KEY': 'fixture-secret'})
+    @patch('requests.post')
+    def test_cloud_document_to_workbook_usage_and_legacy_cache(self, post):
+        successful_response(post.return_value, completion({'insights': [INSIGHT]}))
+        with tempfile.TemporaryDirectory() as td:
+            data = fi.read_cache(td)
+            ex = Mock()
+            ex.download.return_value = (fixture_pdf_bytes, DOC['url'])
+            data['documents'][fi.document_key(DOC)] = {**DOC, 'status': 'Pending download'}
+            fi.process(data, ex, ['TEST'], fi.DEFAULT_MODEL, td, date(2026,1,1), 1, fetch_only=True)
+            doc = next(iter(data['documents'].values()))
+            # Historical provider output must not be interpreted as a new cloud result.
+            old_key = f"1|{fi.DEFAULT_MODEL}|TEST|{doc['sha256']}"
+            data['analyses'][old_key] = {'insights': [INSIGHT]}
+            self.assertEqual(next(sheet.rows(data, fi.DEFAULT_MODEL, ['TEST']))[4],
+                             'Analysis pending for configured model')
+            fi.process(data, ex, ['TEST'], fi.DEFAULT_MODEL, td, date(2026,1,1), 1)
+            self.assertEqual(post.call_count,1)
+            self.assertEqual(ex.download.call_count,1)
+            result = data['analyses'][fi.analysis_key(doc, fi.DEFAULT_MODEL)]
+            self.assertEqual(result['provider'], 'Groq')
+            self.assertEqual(result['usage']['total_tokens'], 140)
+            self.assertIn(old_key, data['analyses'])
+            wb = Workbook()
+            with patch.object(fi, 'selected', return_value=['TEST']):
+                ws = sheet.build(wb, {}, td)
+            payload = sheet_payload(ws)
+            self.assertIn('140 tokens', ws['M4'].value)
+            self.assertTrue(any('Groq' in str(row['values'][12]) for row in payload['data']))
+            wb.close()
 
     def test_model_switch_reuses_pdf_but_separates_insights_and_report(self):
         with tempfile.TemporaryDirectory() as td:
@@ -250,7 +328,7 @@ class ModelConfiguration(unittest.TestCase):
             ex.download.return_value = (fixture_pdf_bytes, DOC['url'])
             with patch.object(fi, 'analyze', side_effect=lambda d,p,m,**kw: fi_analyze(
                     d,p,m,lambda *args: {'insights':[INSIGHT]},**kw)) as analyze:
-                for model in ('qwen3:4b', 'other:7b', 'qwen3:4b'):
+                for model in ('openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'):
                     fi.process(data, ex, ['TEST'], model, td, date(2026,1,1), 1)
                 self.assertEqual(analyze.call_count, 2)
                 self.assertEqual(ex.download.call_count, 1)
@@ -260,12 +338,12 @@ class ModelConfiguration(unittest.TestCase):
             self.assertEqual(next(sheet.rows(data, 'failed:7b', ['TEST']))[4], 'Analysis failed')
             self.assertEqual(next(sheet.rows(data, 'not-run:7b', ['TEST']))[4],
                              'Analysis pending for configured model')
-            for model in ('qwen3:4b', 'other:7b'):
+            for model in ('openai/gpt-oss-120b', 'openai/gpt-oss-20b'):
                 wb = Workbook()
                 with patch.object(fi, 'selected', return_value=['TEST']):
                     ws = sheet.build(wb, {'intelligence': {'model': model}}, td)
                 self.assertIn(model, ws['A2'].value)
-                self.assertTrue(ws['M4'].value.startswith(model + ' |'))
+                self.assertTrue(ws['M4'].value.startswith(model + ' | Groq'))
                 wb.close()
 
 

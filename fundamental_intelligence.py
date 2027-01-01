@@ -1,4 +1,4 @@
-"""Optional, read-only research POC: NSE/BSE filings -> local Ollama -> Excel.
+"""Optional, read-only research POC: NSE/BSE filings -> Groq cloud inference -> Excel.
 
 Run separately from the daily technical screener. Exchange access is best effort;
 no login, browser bypass, trading, or changes to signal scores.
@@ -17,13 +17,14 @@ from urllib.parse import urljoin, urlparse
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / 'data_cache' / 'intelligence'
-VERSION = 1
-DEFAULT_MODEL = 'qwen3:4b'
-# Conservative defaults for small CPU/RAM systems; adjustable in config.json.
-INFERENCE_DEFAULTS = {'chunk_chars': 4000, 'num_ctx': 4096, 'num_predict': 1000,
-                      'max_insights': 3, 'read_timeout_seconds': 900}
-CHECKPOINT_VERSION = 1
-OLLAMA_URL = 'http://127.0.0.1:11434'
+VERSION = 2
+PROVIDER = 'Groq'
+DEFAULT_MODEL = 'openai/gpt-oss-120b'
+# Conservative chunk size for free-tier token quotas, adjustable in config.json.
+INFERENCE_DEFAULTS = {'chunk_chars': 4000, 'max_completion_tokens': 2048,
+                      'max_insights': 3, 'read_timeout_seconds': 90}
+CHECKPOINT_VERSION = 2
+GROQ_URL = 'https://api.groq.com/openai/v1'
 LOG = logging.getLogger(__name__)
 NSE = 'https://www.nseindia.com'
 BSE = 'https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w'
@@ -312,33 +313,73 @@ def configured_model(config, override=None):
     """The report and CLI share one default; a CLI override is only for that run."""
     model = override if override is not None else config.get('intelligence', {}).get('model', DEFAULT_MODEL)
     if not isinstance(model, str) or not model.strip():
-        raise ValueError('intelligence.model must be a non-empty Ollama model name')
+        raise ValueError('intelligence.model must be a non-empty Groq model ID')
     return model.strip()
 
 
-def ensure_model(model):
+class CloudUnavailable(Exception):
+    """Stop further inference in this run on authentication or quota failure."""
+
+
+def cloud_headers():
+    key = os.environ.get('GROQ_API_KEY', '').strip()
+    if not key or key == 'YOUR_API_KEY':
+        raise CloudUnavailable('GROQ_API_KEY is missing. Set it in the current shell before running Intelligence.')
+    return {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+
+
+def cloud_request(method, path, timeout, payload=None):
+    """Groq-only HTTPS transport. Never log credentials or raw provider error bodies."""
     import requests
-    response = requests.get(OLLAMA_URL + '/api/tags', timeout=5)
-    response.raise_for_status()
-    tags = {m.get('name') for m in response.json().get('models', [])}
-    if model not in tags and (':' in model.rsplit('/', 1)[-1] or model + ':latest' not in tags):
-        raise ValueError(f'Local model not installed: {model}. Run: ollama pull {model}')
+    headers = cloud_headers()
+    for attempt in range(2):
+        kwargs = {'headers': headers, 'timeout': timeout, 'allow_redirects': False}
+        if payload is not None:
+            kwargs['json'] = payload
+        try:
+            response = getattr(requests, method)(GROQ_URL + path, **kwargs)
+        except requests.RequestException as e:
+            raise RuntimeError(f'Groq network error ({type(e).__name__}); check connectivity and rerun') from None
+        try:
+            status = response.status_code
+            if status == 429:
+                try:
+                    delay = float(response.headers.get('Retry-After', '5'))
+                except (ValueError, TypeError):
+                    delay = 5
+                if attempt == 0 and 0 <= delay <= 60:
+                    LOG.warning('Groq rate limit reached; retrying once after %.1fs', delay)
+                else:
+                    raise CloudUnavailable('Groq rate limit/quota reached (HTTP 429); resume later or check your account limits')
+            elif status in (401, 403):
+                raise CloudUnavailable(f'Groq authentication/access failed (HTTP {status}); check the API key and model access')
+            elif not 200 <= status < 300:
+                raise RuntimeError(f'Groq API returned HTTP {status}; check model, limits and configuration')
+            else:
+                return response.json()
+        finally:
+            response.close()
+        time.sleep(max(1, delay))
+
+
+def ensure_model(model):
+    result = cloud_request('get', '/models', (10, 20))
+    tags = {m.get('id') for m in result.get('data', [])}
+    if model not in tags:
+        raise CloudUnavailable(f'Groq model not available: {model}. Check your account model list.')
 
 
 def inference_settings(config=None):
     values = {**INFERENCE_DEFAULTS, **(config or {}).get('intelligence', {}).get('inference', {})}
-    bounds = {'chunk_chars': (1000, 16000), 'num_ctx': (2048, 65536),
-              'num_predict': (256, 8192), 'max_insights': (1, 12), 'read_timeout_seconds': (60, 3600)}
+    bounds = {'chunk_chars': (1000, 16000), 'max_completion_tokens': (256, 8192),
+              'max_insights': (1, 12), 'read_timeout_seconds': (10, 600)}
     for key, (low, high) in bounds.items():
         if type(values[key]) is not int or not low <= values[key] <= high:
             raise ValueError(f'intelligence.inference.{key} must be an integer from {low} to {high}')
-    if values['num_predict'] >= values['num_ctx']:
-        raise ValueError('intelligence.inference.num_predict must be smaller than num_ctx')
     return {key: values[key] for key in bounds}
 
 
-def ollama_call(model, symbol, kind_, page_text, settings=None):
-    import requests
+def cloud_call(model, symbol, kind_, page_text, settings=None):
     cfg = settings or INFERENCE_DEFAULTS
     text = '\n\n'.join(f'PDF PAGE {p}\n{v}' for p, v in page_text.items())
     prompt = (f"Extract up to {cfg['max_insights']} important research insights from the supplied filing. Use concise answers. "
@@ -348,42 +389,27 @@ def ollama_call(model, symbol, kind_, page_text, settings=None):
               'contiguous supporting quote from the reply; skip unanswered questions. Other topics may use a standard '
               'research question. Give the original PDF page number; omit items without evidence. No investment '
               f'recommendation. Empty insights is valid. Company: {symbol}; document: {kind_}.\nDOCUMENT:\n{text}')
-    # Streaming prevents a long but active generation from hitting a whole-response read timeout.
-    # The configured read timeout still bounds inactivity (including model load/prompt evaluation).
+    # Strict schema requires a supported model, and non-streaming simplifies completion checks.
+    payload = {'model': model, 'stream': False, 'temperature': 0,
+               'max_completion_tokens': cfg['max_completion_tokens'],
+               'response_format': {'type': 'json_schema', 'json_schema': {
+                   'name': 'filing_insights', 'strict': True, 'schema': SCHEMA}},
+               'messages': [{'role': 'user', 'content': prompt}]}
     started = time.monotonic()
-    response = requests.post(OLLAMA_URL + '/api/chat', json={'model': model, 'stream': True,
-        'format': SCHEMA, 'think': False, 'keep_alive': '10m', 'messages': [{'role': 'user', 'content': prompt}],
-        'options': {'temperature': 0, 'num_ctx': cfg['num_ctx'], 'num_predict': cfg['num_predict']}},
-        stream=True, timeout=(10, cfg['read_timeout_seconds']))
-    last_log = started
-    parts, done, received = [], False, 0
-    try:
-        response.raise_for_status()
-        for line in response.iter_lines():
-            if not line:
-                continue
-            packet = json.loads(line)
-            if packet.get('error'):
-                raise ValueError('Ollama stream error: ' + str(packet['error']))
-            part = packet.get('message', {}).get('content', '')
-            if part:
-                if not parts:
-                    LOG.info('  Ollama started generating after %.1fs', time.monotonic() - started)
-                parts.append(part)
-                received += len(part)
-            if time.monotonic() - last_log >= 30:
-                LOG.info('  Ollama generating: %s output characters, elapsed %.1fs', received, time.monotonic() - started)
-                last_log = time.monotonic()
-            if packet.get('done') is True:
-                if packet.get('done_reason') == 'length':
-                    raise ValueError('Ollama reached the output token limit; increase intelligence.inference.num_predict or reduce max_insights')
-                done = True
-                break
-    finally:
-        response.close()
-    if not done:
-        raise ValueError('Ollama stream ended before completion; retry to resume the document')
-    return json.loads(''.join(parts))
+    packet = cloud_request('post', '/chat/completions', (10, cfg['read_timeout_seconds']), payload)
+    choices = packet.get('choices', [])
+    if not choices or choices[0].get('finish_reason') != 'stop':
+        if choices and choices[0].get('finish_reason') == 'length':
+            raise ValueError('Groq reached the output token limit; increase intelligence.inference.max_completion_tokens or reduce max_insights')
+        raise ValueError('Groq response ended without successful completion; retry to resume')
+    result = json.loads(choices[0].get('message', {}).get('content') or '')
+    if not isinstance(result, dict) or not isinstance(result.get('insights'), list):
+        raise ValueError('Invalid model JSON')
+    usage = packet.get('usage') or {}
+    result['_usage'] = {k: usage[k] for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')
+                        if type(usage.get(k)) is int and usage[k] >= 0}
+    LOG.info('  Groq %s: %.2fs; usage %s', model, time.monotonic() - started, result['_usage'])
+    return result
 
 
 def check_model(model, settings=None):
@@ -391,7 +417,7 @@ def check_model(model, settings=None):
     ensure_model(model)
     pages = {1: 'Management stated: We expect revenue growth of 12 percent in FY27.'}
     start = time.monotonic()
-    accepted, rejected = validate(ollama_call(model, 'SYNTHETIC TEST', 'Investor presentation', pages, settings), pages)
+    accepted, rejected = validate(cloud_call(model, 'SYNTHETIC TEST', 'Investor presentation', pages, settings), pages)
     if not accepted:
         raise ValueError('Model returned no evidence-backed insights on the synthetic example')
     LOG.info('Model %s responded with %s verified quote(s), %s rejected row(s) in %.1fs.',
@@ -415,11 +441,12 @@ class AnalysisPaused(Exception):
 def analyze(doc, path, model, call=None, settings=None, checkpoint_root=None, max_chunks=None):
     cfg = settings or INFERENCE_DEFAULTS
     if call is None:
-        call = lambda m, s, k, g: ollama_call(m, s, k, g, cfg)
+        call = lambda m, s, k, g: cloud_call(m, s, k, g, cfg)
     pages = pdf_pages(path)
     if sum(len(norm(t)) for t in pages.values()) < 150:
         raise ValueError('No extractable text; scanned/link-only PDF needs manual review')
     found, rejected, seen = [], 0, set()
+    usage = {}
     groups = list(chunks(pages, limit=cfg['chunk_chars']))
     LOG.info('%s %s: %s PDF pages, %s chunks with %s', doc['symbol'], doc['kind'], len(pages), len(groups), model)
     new_chunks = 0
@@ -433,26 +460,34 @@ def analyze(doc, path, model, call=None, settings=None, checkpoint_root=None, ma
                 candidate = json.loads(checkpoint.read_text(encoding='utf-8'))
                 rows, bad = validate({'insights': candidate['insights']}, group)
                 if not bad and type(candidate['rejected']) is int and candidate['rejected'] >= 0:
-                    cached = rows, candidate['rejected']
+                    cached = rows, candidate['rejected'], candidate.get('usage', {})
             except (OSError, ValueError, KeyError, TypeError):
                 LOG.warning('Ignoring invalid checkpoint for %s', marker)
         if cached is not None:
-            rows, bad = cached
+            rows, bad, chunk_usage = cached
             LOG.info('  %s: reused completed checkpoint (%s insights)', marker, len(rows))
         else:
             if max_chunks is not None and new_chunks >= max_chunks:
                 raise AnalysisPaused(f'{n-1}/{len(groups)} chunks complete; rerun to resume')
             start = time.monotonic()
-            LOG.info('  %s: sending %s characters to Ollama', marker, sum(len(t) for t in group.values()))
+            LOG.info('  %s: sending %s characters of public filing text to Groq', marker, sum(len(t) for t in group.values()))
             try:
-                rows, bad = validate(call(model, doc['symbol'], doc['kind'], group), group)
+                response = call(model, doc['symbol'], doc['kind'], group)
+                rows, bad = validate(response, group)
+                chunk_usage = response.get('_usage', {})
                 if checkpoint is not None:
-                    atomic_json(checkpoint, {'insights': rows, 'rejected': bad})
+                    atomic_json(checkpoint, {'insights': rows, 'rejected': bad, 'usage': chunk_usage})
+            except CloudUnavailable:
+                raise
             except Exception as e:
                 raise RuntimeError(f'{marker}: {e}') from e
             new_chunks += 1
             LOG.info('  %s: completed in %.1fs (%s accepted, %s rejected)', marker,
                      time.monotonic() - start, len(rows), bad)
+        if isinstance(chunk_usage, dict):
+            for name in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+                if type(chunk_usage.get(name)) is int and chunk_usage[name] >= 0:
+                    usage[name] = usage.get(name, 0) + chunk_usage[name]
         rejected += bad
         for row in rows:
             key = (norm(row['question']), norm(row['answer']))
@@ -461,11 +496,11 @@ def analyze(doc, path, model, call=None, settings=None, checkpoint_root=None, ma
                 seen.add(key)
     return {'insights': found, 'rejected': rejected, 'model': model, 'analyzed': now(),
             'page_count': len(pages), 'text_pages': sum(bool(t.strip()) for t in pages.values()),
-            'chunk_count': len(groups), 'inference_settings': dict(cfg)}
+            'chunk_count': len(groups), 'provider': PROVIDER, 'usage': usage, 'inference_settings': dict(cfg)}
 
 
 def analysis_key(doc, model):
-    return f"{VERSION}|{model}|{doc['symbol']}|{doc.get('sha256', '')}"
+    return f"{VERSION}|{PROVIDER}|{model}|{doc['symbol']}|{doc.get('sha256', '')}"
 
 
 def process(data, exchange, symbols, model, root, start, max_documents, fetch_only=False, settings=None, max_chunks=None):
@@ -516,6 +551,13 @@ def process(data, exchange, symbols, model, root, start, max_documents, fetch_on
                 doc['status'] = 'Analyzed'
                 doc.get('analysis_errors', {}).pop(model, None)
             doc.pop('error', None)
+        except CloudUnavailable as e:
+            doc['status'] = 'Downloaded; analysis pending'
+            doc.pop('error', None)
+            doc.get('analysis_errors', {}).pop(model, None)
+            save_cache(data, root)
+            LOG.warning('%s; completed chunks are saved. Resume later.', e)
+            raise
         except AnalysisPaused as e:
             doc['status'] = 'Downloaded; analysis pending'
             doc.pop('error', None)
@@ -547,7 +589,7 @@ def main(argv=None):
     ap.add_argument('--days', type=int, default=450, help='filing lookback, default 450 days')
     ap.add_argument('--max-documents', type=int, default=16, help='max attempted documents per invocation')
     ap.add_argument('--max-chunks', type=int, help='limit newly analyzed chunks per document for this run; saved chunks are reused')
-    ap.add_argument('--model', help='temporary Ollama model override; report uses intelligence.model in config.json')
+    ap.add_argument('--model', help='temporary Groq model override; report uses intelligence.model in config.json')
     ap.add_argument('--check-model', action='store_true', help='test the selected model using a synthetic disclosure; no exchange or cache access')
     ap.add_argument('--fetch-only', action='store_true', help='download without LLM')
     ap.add_argument('--cached-only', action='store_true', help='skip discovery, process previously listed filings')
@@ -562,13 +604,13 @@ def main(argv=None):
         settings = inference_settings(config)
     except ValueError as e:
         ap.error(str(e))
-    LOG.info('Intelligence model: %s; chunk %s chars, context %s, output %s tokens, idle timeout %ss',
-             model, settings['chunk_chars'], settings['num_ctx'], settings['num_predict'], settings['read_timeout_seconds'])
+    LOG.info('Intelligence provider: Groq; model: %s; chunk %s chars, output limit %s tokens, read timeout %ss',
+             model, settings['chunk_chars'], settings['max_completion_tokens'], settings['read_timeout_seconds'])
     if a.check_model:
         try:
             check_model(model, settings)
         except Exception as e:
-            LOG.error('Ollama model check failed: %s', e)
+            LOG.error('Groq model check failed: %s', e)
             return 1
         return 0
     if a.model:
@@ -583,14 +625,20 @@ def main(argv=None):
     start = end - timedelta(days=a.days)
     if not a.cached_only:
         discover(data, exchange, symbols, codes, start, end, CACHE)
+    unavailable = False
     if not a.fetch_only:
         try:
             ensure_model(model)
         except Exception as e:
-            LOG.warning('Ollama unavailable (%s); downloading only. Run again after setup.', e)
+            LOG.warning('Groq unavailable (%s); downloading only. Run again after setup.', e)
             a.fetch_only = True
-    n = process(data, exchange, symbols, model, CACHE, start, a.max_documents, a.fetch_only, settings, a.max_chunks)
+            unavailable = True
+    try:
+        n = process(data, exchange, symbols, model, CACHE, start, a.max_documents, a.fetch_only, settings, a.max_chunks)
+    except CloudUnavailable:
+        return 1
     LOG.info('%s documents attempted. Run the daily report to view cached Intelligence.', n)
+    return 1 if unavailable else 0
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Read cached fundamental research only; never call NSE/BSE or Ollama in reporting."""
+"""Read cached fundamental research only; never call NSE/BSE or cloud inference in reporting."""
 import logging
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -27,7 +27,10 @@ def rows(data, model, symbols):
         base = [symbol, kind, filed, doc['exchange']]
         if a:
             status = 'Evidence found' if a['insights'] else 'No verified insights extracted'
-            detail = f"{a['model']} | text pages {a['text_pages']}/{a['page_count']}; rejected rows {a['rejected']}"
+            detail = f"{a['model']} | {a.get('provider', fi.PROVIDER)}; text pages {a['text_pages']}/{a['page_count']}; rejected rows {a['rejected']}"
+            usage = a.get('usage', {})
+            if 'total_tokens' in usage:
+                detail += f"; {usage['total_tokens']} tokens (completed chunks)"
             if a['text_pages'] < a['page_count'] or a['rejected']:
                 status += ' (partial)'
             for item in a['insights'] or [{}]:
@@ -37,7 +40,7 @@ def rows(data, model, symbols):
             if doc.get('sha256'):
                 error = doc.get('analysis_errors', {}).get(model)
                 status = 'Analysis failed' if error else 'Analysis pending for configured model'
-                detail = f'{model} | {error}' if error else model
+                detail = f'{model} | Groq | {error}' if error else f'{model} | Groq'
             else:
                 status, detail = doc['status'], doc.get('error')
             yield base + [status, None, None, None, None, None, source, doc.get('downloaded'), detail]
@@ -63,7 +66,7 @@ def build(wb, config, cache_root=fi.CACHE):
     try:
         data = fi.read_cache(cache_root)
         model = fi.configured_model(config)
-        ws['A2'] = f"Configured model: {model}. Read source quotes and original PDF; missing insight is not proof of non-disclosure. Filter Stock / Topic; refresh report after intelligence run."
+        ws['A2'] = f"Groq cloud model: {model}. Read source quotes and original PDF; missing insight is not proof of non-disclosure. Filter Stock / Topic; refresh report after intelligence run."
         result = list(rows(data, model, fi.selected(config)))
     except Exception as e:
         logging.getLogger(__name__).warning('Intelligence cache unavailable: %s', e)

@@ -4,7 +4,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment
 
 TABS = {
-    "Intelligence": "Read source-linked AI summaries of selected companies’ filed transcripts and presentations. Filter by Stock and Topic. Check PDF page, filing date and exchange coverage. Evidence found means a quote matched, not that the AI interpretation is verified. Missing insight is not proof of non-disclosure; not a trading signal.",
+    "Intelligence": "Read cached, source-linked Groq cloud AI summaries of selected companies’ filed transcripts and presentations. Filter by Stock and Topic. Check PDF page, filing date and exchange coverage. Evidence found means a quote matched, not that the AI interpretation is verified. Missing insight is not proof of non-disclosure; not a trading signal.",
     "Action Plan": "Start here: review holdings warnings, fresh eligible research candidates, possible weekly triggers, sectors and results. A BUY is a study lead, not an order. Each section has its own columns.",
     "Signal Research": "Prioritize eligible new BUY/ADD signals using growth, delivery and sector evidence. Compare BUY with BUY and ADD with ADD. Missing evidence earns no point; the rank is not a return forecast.",
     "Compounders": "Study consistent revenue and profit growers. A star means a qualifying weekly trigger as well as growth, not a guarantee of future returns. Check valuation and filing quality.",
@@ -59,7 +59,7 @@ METRICS = {
     "pdf page": "One-based page number in the original PDF, including cover pages.",
     "source url": "Original exchange PDF link; verify the document and publication date.",
     "checked / analyzed (utc)": "Timestamp of source check or AI analysis, not the financial reporting period.",
-    "model / detail": "Model and text extraction/rejection coverage, or details of missing and failed requests.",
+    "model / detail": "Cloud provider/model, text-page coverage, rejected rows and tokens for completed chunks (not billed usage), or details of missing/failed requests.",
     "why": "Supporting reasons for this particular classification; verify the underlying indicators.",
     "why (from signals)": "Weekly signal reason plus holding-specific review information.",
     "what to watch for": "Condition to monitor; a preview is not a confirmed weekly action.",

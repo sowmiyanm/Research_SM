@@ -1406,77 +1406,91 @@ access to NSE (an Indian internet connection works best). Runs on Windows, macOS
 
 Educational and personal use only. Not investment advice.
 
-## Optional POC: Fundamental Intelligence (NSE/BSE + local LLM)
+## Optional POC: Fundamental Intelligence (NSE/BSE + Groq cloud LLM)
 
-**Purpose:** read management's own disclosures and important analyst questions, alongside
+**Purpose:** read management's own disclosures and important analyst questions alongside
 existing financial/technical evidence. It is not part of the signal score or replacement rule.
-No external AI subscription, trading login, or order execution is involved. The daily run
-only reads its local cache, even if Ollama is offline.
+The daily report and localhost viewer only read the local cache: no cloud key or API call is
+needed to generate or view the report. Only the separate Intelligence command sends public filing
+text and its company/document labels to Groq for inference. Holdings quantities, portfolio values,
+broker credentials and technical signals stay local. No trading login or order execution is involved.
 
 ### Setup on Windows
 
-1. Install [Ollama](https://ollama.com/) and start it. Open PowerShell in this repository.
-2. Install/update the Python dependencies (`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`,
-   or `python -m pip install -r requirements.txt` if no virtual environment).
-3. Download the local model with `ollama pull qwen3:4b`. CPU inference works but may be slow;
-   choose a model that fits your RAM/GPU. Verify installation with `ollama list`. The model can be changed
-   in `config.json` (`intelligence.model`); use the exact installed tag, e.g. `qwen3:4b`.
-   On an 8 GB RAM laptop, close unnecessary applications before running inference.
-   Run this small connectivity and structured-output smoke test before processing real filings:
+1. Open [Groq Console](https://console.groq.com/keys), sign in, and create an API key.
+   Groq may offer a limited free tier; check your account's current usage limits and charges.
+   No local LLM installation or GPU is needed.
+2. Open PowerShell in this repository and install/update dependencies
+   (`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, or
+   `python -m pip install -r requirements.txt` if no virtual environment).
+3. Set the API key in that same PowerShell window, replacing the placeholder with your own key.
+   Never paste the key into a chat, configuration file or Git commit.
 
    ```powershell
+   $env:GROQ_API_KEY = "YOUR_API_KEY"
    .\run.bat intelligence --check-model
    ```
 
-   The test sends a synthetic disclosure to Ollama, checks the returned JSON and supporting evidence,
-   and exits with an error if the model is unavailable or no valid insight is returned. It does not
-   download filings or write to your research cache. It is not a financial-quality benchmark.
-4. Run `.\run.bat intelligence` for holdings plus manually configured
-   `intelligence.watchlist` symbols. To select stocks explicitly, e.g.:
+   The environment variable is session-only. Set it again when opening a new terminal.
+   On macOS/Linux use `export GROQ_API_KEY="YOUR_API_KEY"` followed by
+   `bash run.sh intelligence --check-model`.
+   The test sends a synthetic disclosure to Groq, checks the returned JSON and supporting evidence,
+   and exits with an error if the key/model is unavailable or no valid insight is returned. It does not
+   download filings or write to your research cache, but consumes a small amount of API quota.
+   This is a connectivity/format test, not a financial-quality benchmark.
+4. Run `.\run.bat intelligence` for holdings plus configured `intelligence.watchlist` symbols.
+   To test the existing cached RELIANCE filings without repeating exchange discovery:
+
+   ```powershell
+   .\run.bat intelligence RELIANCE --cached-only --days 90 --max-documents 1
+   ```
+
+   To discover new filings instead:
 
    ```powershell
    .\run.bat intelligence RELIANCE --days 90 --max-documents 4
    ```
 
-   For more than eight arguments after the mode, invoke `.\.venv\Scripts\python.exe fundamental_intelligence.py`
-   directly with your arguments. macOS/Linux: `bash run.sh intelligence RELIANCE --days 90`.
-   `--fetch-only` lists and downloads documents without calling Ollama. `--cached-only` skips
-   announcement discovery (it may still download pending PDFs); combine it with a symbol to retry
-   processing after starting Ollama. If Ollama is unavailable, the command downloads only.
-   To try another installed model without editing the configuration, run e.g.:
+   `--fetch-only` lists and downloads documents without any LLM call or API key.
+   `--cached-only` skips announcement discovery (it may still download previously listed PDFs).
+   If Groq is unavailable at startup, the command downloads only, reports the problem and returns
+   a non-zero exit code. If authentication or quota fails during analysis, it stops cloud calls,
+   saves completed chunks, and returns a non-zero exit code. Short HTTP 429 retry windows (up to
+   60 seconds) are retried once; otherwise rerun later. There is no automatic switch to another model.
+
+   The default is `openai/gpt-oss-120b`. To test another Groq model that supports strict JSON schema:
 
    ```powershell
-   .\run.bat intelligence --model qwen3:1.7b --check-model
-   .\run.bat intelligence RELIANCE --model qwen3:1.7b --cached-only --max-documents 1
+   .\run.bat intelligence --model openai/gpt-oss-20b --check-model
+   .\run.bat intelligence RELIANCE --model openai/gpt-oss-20b --cached-only --max-documents 1
    ```
 
-   Each model gets its own analysis cache, so switching models does not overwrite earlier insights.
-   The temporary `--model` override does not change the Excel/viewer selection: set
-   `intelligence.model` in `config.json` to the desired model before regenerating the report.
-   Only compare models on the same cached PDFs and check the extracted statements against the source.
+   Each model has its own analysis cache. A temporary `--model` override does not change
+   the Excel/viewer selection: edit `intelligence.model` in `config.json` before regenerating the report.
+   The cloud provider is Groq only; adding another provider is future work. Previously downloaded
+   PDFs are reused; previous local-model analyses and checkpoints are retained on disk but not used
+   as cloud results. Run Intelligence again to produce cloud insights.
 
-   **Slow inference or read timeout?** On small CPU/RAM machines, start with a single document:
+   **Control usage and resume safely:** start with one newly analyzed chunk:
 
    ```powershell
    .\run.bat intelligence RELIANCE --cached-only --days 90 --max-documents 1 --max-chunks 1
    ```
 
-   This limits a test to one new chunk of one document, without calling it analyzed prematurely.
-   Omit `--max-chunks 1` to continue processing all remaining chunks. The command prints PDF page ranges, chunk progress, elapsed generation time and the specific
-   exception if a chunk fails. Ollama streams its JSON response; the default inactivity/read timeout
-   is 900 seconds (15 minutes without response data, not a document-wide limit). Chunk checkpoints in
-   `data_cache/intelligence/chunks/` are saved after complete responses and reused on retry. You can
-   stop with Ctrl+C and restart the command after closing other applications. Only complete document
-   analyses appear as evidence-backed rows in the report. Change `intelligence.inference` in
-   `config.json` if necessary: default `chunk_chars=4000`, `num_ctx=4096`, `num_predict=1000`,
-   `max_insights=3`, `read_timeout_seconds=900`. Smaller chunks/context and fewer insights per chunk
-   can help low-memory machines, at the cost of less cross-page context or fewer extracted details.
-   Changing generation settings starts new checkpoints; changing only timeout reuses existing ones.
-   Already-complete analyses remain cached by model tag. Use `ollama ps` in another PowerShell window
-   to see whether the model is loaded and running on CPU/GPU. The first model load may be slow.
-   Even with streaming, an underpowered system may still time out during model load or prompt evaluation.
-5. Run `.\run.bat` to regenerate the workbook, then open **Intelligence**
-   in Excel or `.\run.bat viewer` at [localhost](http://127.0.0.1:8766/).
+   Omit `--max-chunks 1` to process remaining chunks. For more than eight arguments after the mode,
+   invoke `.\.venv\Scripts\python.exe fundamental_intelligence.py` directly.
+   Defaults in `intelligence.inference`: `chunk_chars=4000`, `max_completion_tokens=2048`,
+   `max_insights=3`, `read_timeout_seconds=90`. The token limit includes any model reasoning tokens.
+   Logs show page ranges, elapsed time, token usage and errors; successful chunk usage is cached
+   and summarized in the Intelligence tab. Failed/retried calls may also consume quota and are not
+   included in that summary. Check Groq's dashboard for actual billed usage; the app does not
+   enforce a monetary budget. `--max-documents` and `--max-chunks` bound the run.
+   Only completed documents appear as evidence-backed rows. Ctrl+C or a failure preserves completed
+   chunk checkpoints; changing generation settings starts new checkpoints, and changing the read
+   timeout alone reuses them. Already-complete cloud analyses remain cached by model and filing.
+
+5. Run `.\run.bat` to regenerate the workbook, then open **Intelligence** in Excel or
+   `.\run.bat viewer` at [localhost](http://127.0.0.1:8766/).
 
 ### Which stocks / documents are checked?
 
