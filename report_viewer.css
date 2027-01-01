@@ -158,3 +158,6 @@ td.signal-positive { color: #15643a; font-weight: 650; }
 td.signal-review { color: #995500; font-weight: 650; }
 td.signal-block { color: #a52121; font-weight: 650; }
 td.signal-unknown { color: #64748b; }
+
+/* Filing research answers need room to read without hovering. */
+td.intelligence-text { white-space: normal; min-width: 240px; max-width: 420px; overflow-wrap: anywhere; vertical-align: top; }

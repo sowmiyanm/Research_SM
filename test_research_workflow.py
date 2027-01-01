@@ -67,7 +67,7 @@ class ResearchWorkflow(unittest.TestCase):
         self.assertEqual(ws["C11"].comment.text, data["metricHelp"]["11"]["2"])
         self.assertIn("CHECK-DATE",data["actions"])
         self.assertTrue(ws["A1"].comment)
-        self.assertEqual(set(report_help.TABS), {"Action Plan","Signal Research","Compounders","Signals","Holdings","Replacement Review","Sector Trends","Sector 52W Highs","Results","Shortlist","Turnaround","Report","Daily Bands","Sector Analysis","PEAD","Data Status","Guide"})
+        self.assertEqual(set(report_help.TABS), {"Intelligence","Action Plan","Signal Research","Compounders","Signals","Holdings","Replacement Review","Sector Trends","Sector 52W Highs","Results","Shortlist","Turnaround","Report","Daily Bands","Sector Analysis","PEAD","Data Status","Guide"})
 
 
 if __name__ == "__main__":

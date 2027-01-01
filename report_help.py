@@ -4,6 +4,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment
 
 TABS = {
+    "Intelligence": "Read source-linked AI summaries of selected companies’ filed transcripts and presentations. Filter by Stock and Topic. Check PDF page, filing date and exchange coverage. Evidence found means a quote matched, not that the AI interpretation is verified. Missing insight is not proof of non-disclosure; not a trading signal.",
     "Action Plan": "Start here: review holdings warnings, fresh eligible research candidates, possible weekly triggers, sectors and results. A BUY is a study lead, not an order. Each section has its own columns.",
     "Signal Research": "Prioritize eligible new BUY/ADD signals using growth, delivery and sector evidence. Compare BUY with BUY and ADD with ADD. Missing evidence earns no point; the rank is not a return forecast.",
     "Compounders": "Study consistent revenue and profit growers. A star means a qualifying weekly trigger as well as growth, not a guarantee of future returns. Check valuation and filing quality.",
@@ -47,6 +48,18 @@ ACTIONS = {
     "Fail": "This specific research check did not pass.",
 }
 METRICS = {
+    "document type": "Transcript, investor presentation, or exchange coverage record.",
+    "filing date": "Date the document was published by the exchange, not necessarily the quarter end or call date.",
+    "exchange": "Exchange from which the source document or coverage status was obtained.",
+    "research status": "Download, analysis, or exchange-check status. Partial/unavailable is not proof of non-disclosure.",
+    "topic": "Research question category; not an investment signal.",
+    "research question": "Actual analyst question when extracted verbatim, otherwise a standard research question.",
+    "management answer / summary": "AI paraphrase of the disclosed information; verify the evidence quote and document before relying on it.",
+    "evidence quote": "Text matched against the extracted PDF page. This does not validate every claim in the summary.",
+    "pdf page": "One-based page number in the original PDF, including cover pages.",
+    "source url": "Original exchange PDF link; verify the document and publication date.",
+    "checked / analyzed (utc)": "Timestamp of source check or AI analysis, not the financial reporting period.",
+    "model / detail": "Model and text extraction/rejection coverage, or details of missing and failed requests.",
     "why": "Supporting reasons for this particular classification; verify the underlying indicators.",
     "why (from signals)": "Weekly signal reason plus holding-specific review information.",
     "what to watch for": "Condition to monitor; a preview is not a confirmed weekly action.",
@@ -206,7 +219,7 @@ def metric(label):
     return ""
 
 # Fixed rows are the actual generator's column headers. Empty optional tables have no header.
-HEADER_ROWS = {"Signal Research": 4, "Compounders": 4, "Signals": 4, "Holdings": 2,
+HEADER_ROWS = {"Intelligence": 3, "Signal Research": 4, "Compounders": 4, "Signals": 4, "Holdings": 2,
                "Sector Trends": 4, "Sector 52W Highs": 4, "Results": 4, "Shortlist": 2,
                "Turnaround": 3, "Report": 1, "PEAD": 3, "Replacement Review": 3, "Data Status": 2}
 

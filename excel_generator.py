@@ -323,6 +323,13 @@ class ExcelReportGenerator:
         except Exception as e:
             logger.warning(f"Guide sheet skipped: {e}")
 
+        # Optional cached fundamental research; no network or LLM during reporting.
+        try:
+            import intelligence_sheet
+            intelligence_sheet.build(wb, self.config)
+        except Exception as e:
+            logger.warning(f"Intelligence sheet skipped: {e}")
+
         import review_support
         import report_help
         review_support.build(self, wb, ticker_data_dict, results, benchmark_df)

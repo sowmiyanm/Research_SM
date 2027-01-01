@@ -19,6 +19,9 @@ const document = {getElementById:id=>document[id]??=new Element(),
   await eval("(async()=>{"+js.trimEnd().replace(/loadReport\(\);$/, "await loadReport();")+ `
     const table=()=>elements.table.children[1].children.map(tr=>tr.children.map(td=>td.textContent));
     assert(state.sheets.length>=15);
+    assert(safeFilingUrl("https://nsearchives.nseindia.in/corporate/test.pdf"));
+    assert(!safeFilingUrl("https://www.bseindia.com.evil.test/test.pdf"));
+    assert(!safeFilingUrl("javascript:alert(1)"));
     assert(document.getElementById("freshness").textContent.includes("Latest stock close"));
     const section=state.sections.find(s=>s.title.startsWith("2."));
     document.getElementById("section-select").value=String(section.start);

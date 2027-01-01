@@ -36,6 +36,14 @@ const elements = {
   clear: document.getElementById("clear-button"),
 };
 
+function safeFilingUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+      ["www.nseindia.com", "www.nseindia.in", "nseindia.com", "nseindia.in", "nsearchives.nseindia.com", "nsearchives.nseindia.in", "archives.nseindia.com", "www.bseindia.com", "bseindia.com"].includes(url.hostname);
+  } catch { return false; }
+}
+
 function excelColumnName(index) {
   let number = index + 1;
   let name = "";
@@ -332,6 +340,17 @@ function renderTable() {
     row.values.slice(0, labels.length).forEach((value, index) => {
       const td = document.createElement("td");
       td.textContent = displayValue(value, row.formats?.[index] ?? "General");
+      if (state.currentSheet === "Intelligence") {
+        if (["Research question", "Management answer / summary", "Evidence quote", "Model / detail"].includes(labels[index])) {
+          td.classList.add("intelligence-text");
+        }
+        if (labels[index] === "Source URL" && safeFilingUrl(value)) {
+          const link = document.createElement("a");
+          link.href = value; link.target = "_blank"; link.rel = "noopener noreferrer";
+          link.textContent = "Open source PDF";
+          td.replaceChildren(link);
+        }
+      }
       if (typeof value === "number") td.classList.add("numeric");
       if (value !== null && value !== undefined) {
         const token = String(value).replace(/^★\s*/, "").split(" — ")[0];

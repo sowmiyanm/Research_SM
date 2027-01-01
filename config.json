@@ -77,6 +77,12 @@
     "_comment": "VC Stage Analysis (stage_analysis.py) -> 'Signals' sheet. Port of the Virtuclass Pine indicator: 30-week SMA + RS vs Nifty 500 = (C/C[30])/(N500/N500[30]) - 1, smoothed by a 10-period SMA. rs_timeframe 'W' = weekly-chart reading (30 weeks), 'D' = daily chart (30 days). top_n 0 = show all. require_rs_positive: only stocks with RS > 0 can be BUY/ADD (else NO-BUY); Shortlist and Turnaround buy tiers fail closed on RS. replace_legacy_rs: Report/Shortlist/Turnaround/PEAD RS columns use this same Pine RS vs Nifty 500 instead of the old Nifty-50 Mansfield RS. Put open positions in holdings.csv (symbol,buy_price) to get a Holdings sheet with SELL/TIGHTEN triggers."
   },
   "holdings_file": "holdings.csv",
+  "intelligence": {
+    "watchlist": [],
+    "bse_codes": {"RELIANCE": "500325"},
+    "model": "qwen3:8b",
+    "_comment": "Optional POC. Default: holdings + watchlist; BSE requires verified six-digit scrip codes keyed by NSE symbol. Daily report reads cache only."
+  },
   "compounders": {
     "enabled": true,
     "quarters": 3,

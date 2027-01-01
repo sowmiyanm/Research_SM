@@ -31,3 +31,6 @@ stock_screener.log
 /data_cache/research_snapshots/
 /data_cache/sector_history.csv
 /data_cache/filings.csv
+
+# Local research documents and model summaries
+/data_cache/intelligence/

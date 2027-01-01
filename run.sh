@@ -11,7 +11,8 @@ case "${1:-daily}" in
   daily)   "$PY" main.py ;;
   monthly) "$PY" main.py --mode monthly ;;
   results) "$PY" quarterly_results.py --backfill --force && "$PY" quarterly_results.py --repair ;;
+  intelligence) shift; "$PY" fundamental_intelligence.py "$@" ;;
   backtest) shift; "$PY" backtest.py "$@" ;;
   doctor)  "$PY" doctor.py --online ;;
-  *) echo "usage: bash run.sh [daily|monthly|results|doctor|viewer|backtest]"; exit 1 ;;
+  *) echo "usage: bash run.sh [daily|monthly|results|doctor|viewer|backtest|intelligence]"; exit 1 ;;
 esac

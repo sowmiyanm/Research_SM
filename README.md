@@ -57,8 +57,8 @@ sale. No orders are placed, and the report does not build or allocate your portf
    of holdings is missing). Existing holdings are separately monitored. BUY and ADD are
    ranked separately in Signal Research; Passed is the number of supporting checks out of
    three, Known is the number that could actually be evaluated.
-5. Study the company: read Results, compare sector/peers, valuation, balance sheet, annual
-   report and announcements. Check the latest price against the entry ceiling. A high score
+5. Study the company: read Results and the optional [Intelligence tab](#optional-poc-fundamental-intelligence-nsebse--local-llm),
+   compare sector/peers, valuation, balance sheet, annual report and announcements. Check the latest price against the entry ceiling. A high score
    is not a return forecast. Write down your own thesis before making any decision.
 
 ### What does the evidence mean?
@@ -247,6 +247,7 @@ The file is named `Delivery_Report_YYYY-MM-DD.xlsx`. The filename is a report da
 | — | **Signal Research** | Rank fresh eligible new triggers by three research checks | Daily |
 | — | **Replacement Review** | Advisory matched-week comparison of flagged holdings and study candidates | When reviewing holdings |
 | — | **Data Status** | Source dates and coverage; check before interpreting signals | Daily |
+| — | **[Intelligence](#optional-poc-fundamental-intelligence-nsebse--local-llm)** | Cached, source-linked management commentary and key analyst questions for selected companies | After new filings / on demand |
 | 2 | **Compounders** | Companies growing revenue AND profit ≥15% YoY in each of the last 3 quarters, and the **★ VERY IMPORTANT BUY** trigger | **Daily, second** |
 | 3 | **Signals** | A BUY/SELL/HOLD verdict for every stock, using the 30-week line + RS vs Nifty 500 | Daily |
 | 4 | **Holdings** | Verdict + trailing stop for **your** stocks (from `holdings.csv`) | **Daily** |
@@ -1404,3 +1405,77 @@ access to NSE (an Indian internet connection works best). Runs on Windows, macOS
 ### License
 
 Educational and personal use only. Not investment advice.
+
+## Optional POC: Fundamental Intelligence (NSE/BSE + local LLM)
+
+**Purpose:** read management's own disclosures and important analyst questions, alongside
+existing financial/technical evidence. It is not part of the signal score or replacement rule.
+No external AI subscription, trading login, or order execution is involved. The daily run
+only reads its local cache, even if Ollama is offline.
+
+### Setup on Windows
+
+1. Install [Ollama](https://ollama.com/) and start it. Open PowerShell in this repository.
+2. Install/update the Python dependencies (`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`,
+   or `python -m pip install -r requirements.txt` if no virtual environment).
+3. Download the local model with `ollama pull qwen3:8b`. CPU inference works but may be slow;
+   choose a model that fits your RAM/GPU. The model can be changed in `config.json` (`intelligence.model`).
+4. Run `.\run.bat intelligence` for holdings plus manually configured
+   `intelligence.watchlist` symbols. To select stocks explicitly, e.g.:
+
+   ```powershell
+   .\run.bat intelligence RELIANCE --days 90 --max-documents 4
+   ```
+
+   For more than eight arguments after the mode, invoke `.\.venv\Scripts\python.exe fundamental_intelligence.py`
+   directly with your arguments. macOS/Linux: `bash run.sh intelligence RELIANCE --days 90`.
+   `--fetch-only` lists and downloads documents without calling Ollama. `--cached-only` skips
+   announcement discovery (it may still download pending PDFs); combine it with a symbol to retry
+   processing after starting Ollama. If Ollama is unavailable, the command downloads only.
+5. Run `.\run.bat` to regenerate the workbook, then open **Intelligence**
+   in Excel or `.\run.bat viewer` at [localhost](http://127.0.0.1:8766/).
+
+### Which stocks / documents are checked?
+
+Default selection is current non-zero holdings and the manually maintained watchlist; copy any
+new shortlist/compounder research candidates into the watchlist or pass their NSE symbols directly.
+This selection never restricts universe-wide discovery. NSE uses the exchange's public announcements
+website endpoint; BSE uses its public disclosure endpoint with a verified numeric scrip code. In
+`config.json`, add a six-digit BSE code for each selected NSE symbol, e.g. `"RELIANCE": "500325"`.
+Only that verified sample mapping is included by default; unmapped symbols are explicitly marked
+**Not configured** for BSE. Verify each code from official filings before adding it.
+
+The first invocation looks back 450 days (roughly four result seasons, configurable with `--days`),
+then successful checks reuse that coverage with a seven-day overlap. It attempts at most 16 documents
+per invocation by default (latest first, failed attempts behind new work); rerun to process the backlog.
+Identical PDF contents for the same company/model are analyzed once, even if on both exchanges.
+Revisions with new filing URLs are processed separately. The first POC does not re-download already
+cached URLs to detect in-place revisions. No fixed four-quarter completeness guarantee.
+
+### How to read the Intelligence tab
+
+- **Exchange coverage** rows are the most recent query status, including missing mapping or failures;
+  no matching filing is not proof that a company never held a call.
+- **Filing date** is the disclosure publication date, not the quarter-end. Read the period in the source.
+- **Topic / Research question** include key analyst questions (verbatim when accepted), management's
+  growth and margin outlook, order book, expansion, risks, demand and prior commitments where mentioned.
+- **Management answer / summary** is the LLM's paraphrase; it is not a forecast generated by the system.
+- **Evidence quote / PDF page / Source URL** identify the supporting extract and official filing. Quotes
+  are checked for a matching span in extracted text. This does *not* prove that the entire summary or
+  number is accurate; verify the full source. The viewer opens the exchange PDF in a new tab.
+- **Research status** distinguishes pending, failure, no verified insight, and evidence found. Partial
+  text extraction/rejected model rows are marked. A missing topic is unknown, not zero or proof of
+  non-disclosure; the model can miss things even when the status says evidence found.
+- **Checked / analyzed (UTC)** is the latest relevant processing date. Old cached evidence remains
+  visible after a newer exchange check fails. Use the date and coverage records to judge freshness.
+
+Documents and results live in ignored `data_cache/intelligence/` (PDFs and `index.json`). The LLM
+uses text extraction per chunk, not images/audio, and may miss chart-only data, scanned or link-only
+filings, or questions split across chunk boundaries. It validates literal supporting quotes, not
+financial correctness. Exchange web endpoints may change, return partial data, or deny access; use
+approved data access and respect service terms. BSE/NSE are not guaranteed APIs. No analyst consensus,
+quantitative surprise, automated quarter-over-quarter guidance tracking, OCR, or impact on backtests
+in this POC. The default model is an initial candidate, not a validated financial model.
+
+Run `python -m unittest test_fundamental_intelligence` for offline parser, cache, evidence and viewer
+payload tests. Test with selected actual companies locally before relying on the data.
