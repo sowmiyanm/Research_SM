@@ -34,8 +34,13 @@ def rows(data, model, symbols):
                 yield base + [status, item.get('topic'), item.get('question'), item.get('answer'),
                               item.get('quote'), item.get('page'), source, a['analyzed'], detail]
         else:
-            status = doc['status'] if doc['status'] != 'Analyzed' else 'Analysis pending for configured model'
-            yield base + [status, None, None, None, None, None, source, doc.get('downloaded'), doc.get('error')]
+            if doc.get('sha256'):
+                error = doc.get('analysis_errors', {}).get(model)
+                status = 'Analysis failed' if error else 'Analysis pending for configured model'
+                detail = f'{model} | {error}' if error else model
+            else:
+                status, detail = doc['status'], doc.get('error')
+            yield base + [status, None, None, None, None, None, source, doc.get('downloaded'), detail]
     for symbol in sorted(set(symbols) | {k.split('|')[0] for k in data['checks']}):
         for ex in ('NSE', 'BSE'):
             c = data['checks'].get(symbol + '|' + ex, {})
@@ -57,7 +62,8 @@ def build(wb, config, cache_root=fi.CACHE):
     ws.row_dimensions[3].height = 30
     try:
         data = fi.read_cache(cache_root)
-        model = config.get('intelligence', {}).get('model', 'qwen3:8b')
+        model = fi.configured_model(config)
+        ws['A2'] = f"Configured model: {model}. Read source quotes and original PDF; missing insight is not proof of non-disclosure. Filter Stock / Topic; refresh report after intelligence run."
         result = list(rows(data, model, fi.selected(config)))
     except Exception as e:
         logging.getLogger(__name__).warning('Intelligence cache unavailable: %s', e)

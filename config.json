@@ -80,8 +80,8 @@
   "intelligence": {
     "watchlist": [],
     "bse_codes": {"RELIANCE": "500325"},
-    "model": "qwen3:8b",
-    "_comment": "Optional POC. Default: holdings + watchlist; BSE requires verified six-digit scrip codes keyed by NSE symbol. Daily report reads cache only."
+    "model": "qwen3:4b",
+    "_comment": "Optional POC. Change model to an installed Ollama tag. Default: holdings + watchlist; BSE requires verified six-digit scrip codes keyed by NSE symbol. Daily report reads cache only."
   },
   "compounders": {
     "enabled": true,

@@ -18,6 +18,8 @@ from urllib.parse import urljoin, urlparse
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / 'data_cache' / 'intelligence'
 VERSION = 1
+DEFAULT_MODEL = 'qwen3:4b'
+OLLAMA_URL = 'http://127.0.0.1:11434'
 LOG = logging.getLogger(__name__)
 NSE = 'https://www.nseindia.com'
 BSE = 'https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w'
@@ -298,6 +300,23 @@ def validate(result, pages):
     return accepted, rejected
 
 
+def configured_model(config, override=None):
+    """The report and CLI share one default; a CLI override is only for that run."""
+    model = override if override is not None else config.get('intelligence', {}).get('model', DEFAULT_MODEL)
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('intelligence.model must be a non-empty Ollama model name')
+    return model.strip()
+
+
+def ensure_model(model):
+    import requests
+    response = requests.get(OLLAMA_URL + '/api/tags', timeout=5)
+    response.raise_for_status()
+    tags = {m.get('name') for m in response.json().get('models', [])}
+    if model not in tags and (':' in model.rsplit('/', 1)[-1] or model + ':latest' not in tags):
+        raise ValueError(f'Local model not installed: {model}. Run: ollama pull {model}')
+
+
 def ollama_call(model, symbol, kind_, page_text):
     import requests
     text = '\n\n'.join(f'PDF PAGE {p}\n{v}' for p, v in page_text.items())
@@ -309,11 +328,24 @@ def ollama_call(model, symbol, kind_, page_text):
               'research question. Give the exact contiguous supporting quote and original PDF page number; '
               'omit items without evidence. No investment recommendation. Empty insights is valid. '
               f'Company: {symbol}; document: {kind_}.\nDOCUMENT:\n{text}')
-    response = requests.post('http://127.0.0.1:11434/api/chat', json={'model': model, 'stream': False,
+    response = requests.post(OLLAMA_URL + '/api/chat', json={'model': model, 'stream': False,
         'format': SCHEMA, 'think': False, 'messages': [{'role': 'user', 'content': prompt}],
         'options': {'temperature': 0, 'num_ctx': 8192, 'num_predict': 2500}}, timeout=300)
     response.raise_for_status()
     return json.loads(response.json()['message']['content'])
+
+
+def check_model(model):
+    """Check actual inference and the same evidence validation, without any filings/cache."""
+    ensure_model(model)
+    pages = {1: 'Management stated: We expect revenue growth of 12 percent in FY27.'}
+    start = time.monotonic()
+    accepted, rejected = validate(ollama_call(model, 'SYNTHETIC TEST', 'Investor presentation', pages), pages)
+    if not accepted:
+        raise ValueError('Model returned no evidence-backed insights on the synthetic example')
+    LOG.info('Model %s responded with %s verified quote(s), %s rejected row(s) in %.1fs.',
+             model, len(accepted), rejected, time.monotonic() - start)
+    LOG.info('Connectivity/format check passed; financial extraction quality still needs review.')
 
 
 def analyze(doc, path, model, call=ollama_call):
@@ -368,10 +400,13 @@ def process(data, exchange, symbols, model, root, start, max_documents, fetch_on
                 data['analyses'][key] = analyze(doc, path, model)
             if key in data['analyses']:
                 doc['status'] = 'Analyzed'
+                doc.get('analysis_errors', {}).pop(model, None)
             doc.pop('error', None)
         except Exception as e:
             doc['status'] = 'Analysis failed' if doc.get('sha256') else 'Download failed'
             doc['error'] = str(e)[:300]
+            if doc.get('sha256') and not fetch_only:
+                doc.setdefault('analysis_errors', {})[model] = doc['error']
         LOG.info('%s %s %s: %s', doc['symbol'], doc['filed'], doc['kind'], doc['status'])
         save_cache(data, root)
     return attempted
@@ -390,6 +425,8 @@ def main(argv=None):
     ap.add_argument('symbols', nargs='*', help='explicit NSE symbols; default holdings + configured watchlist')
     ap.add_argument('--days', type=int, default=450, help='filing lookback, default 450 days')
     ap.add_argument('--max-documents', type=int, default=16, help='max attempted documents per invocation')
+    ap.add_argument('--model', help='temporary Ollama model override; report uses intelligence.model in config.json')
+    ap.add_argument('--check-model', action='store_true', help='test the selected model using a synthetic disclosure; no exchange or cache access')
     ap.add_argument('--fetch-only', action='store_true', help='download without LLM')
     ap.add_argument('--cached-only', action='store_true', help='skip discovery, process previously listed filings')
     a = ap.parse_args(argv)
@@ -398,10 +435,23 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     config = json.loads((HERE / 'config.json').read_text(encoding='utf-8'))
     cfg = config.get('intelligence', {})
+    try:
+        model = configured_model(config, a.model)
+    except ValueError as e:
+        ap.error(str(e))
+    LOG.info('Intelligence model: %s', model)
+    if a.check_model:
+        try:
+            check_model(model)
+        except Exception as e:
+            LOG.error('Ollama model check failed: %s', e)
+            return 1
+        return 0
+    if a.model:
+        LOG.info('Temporary model override: report still uses intelligence.model from config.json.')
     symbols = selected(config, a.symbols)
     if not symbols:
         ap.error('No symbols selected; specify symbols or configure holdings/watchlist')
-    model = cfg.get('model', 'qwen3:8b')
     codes = {s.upper(): str(c) for s, c in cfg.get('bse_codes', {}).items() if re.fullmatch(r'\d{6}', str(c))}
     data = read_cache()
     exchange = Exchanges()
@@ -411,11 +461,7 @@ def main(argv=None):
         discover(data, exchange, symbols, codes, start, end, CACHE)
     if not a.fetch_only:
         try:
-            import requests
-            r = requests.get('http://127.0.0.1:11434/api/tags', timeout=5)
-            r.raise_for_status()
-            if model not in {m.get('name') for m in r.json().get('models', [])}:
-                raise ValueError(f'Local model not installed: {model}')
+            ensure_model(model)
         except Exception as e:
             LOG.warning('Ollama unavailable (%s); downloading only. Run again after setup.', e)
             a.fetch_only = True
@@ -424,4 +470,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

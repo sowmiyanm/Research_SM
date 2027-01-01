@@ -1418,8 +1418,19 @@ only reads its local cache, even if Ollama is offline.
 1. Install [Ollama](https://ollama.com/) and start it. Open PowerShell in this repository.
 2. Install/update the Python dependencies (`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`,
    or `python -m pip install -r requirements.txt` if no virtual environment).
-3. Download the local model with `ollama pull qwen3:8b`. CPU inference works but may be slow;
-   choose a model that fits your RAM/GPU. The model can be changed in `config.json` (`intelligence.model`).
+3. Download the local model with `ollama pull qwen3:4b`. CPU inference works but may be slow;
+   choose a model that fits your RAM/GPU. Verify installation with `ollama list`. The model can be changed
+   in `config.json` (`intelligence.model`); use the exact installed tag, e.g. `qwen3:4b`.
+   On an 8 GB RAM laptop, close unnecessary applications before running inference.
+   Run this small connectivity and structured-output smoke test before processing real filings:
+
+   ```powershell
+   .\run.bat intelligence --check-model
+   ```
+
+   The test sends a synthetic disclosure to Ollama, checks the returned JSON and supporting evidence,
+   and exits with an error if the model is unavailable or no valid insight is returned. It does not
+   download filings or write to your research cache. It is not a financial-quality benchmark.
 4. Run `.\run.bat intelligence` for holdings plus manually configured
    `intelligence.watchlist` symbols. To select stocks explicitly, e.g.:
 
@@ -1432,6 +1443,17 @@ only reads its local cache, even if Ollama is offline.
    `--fetch-only` lists and downloads documents without calling Ollama. `--cached-only` skips
    announcement discovery (it may still download pending PDFs); combine it with a symbol to retry
    processing after starting Ollama. If Ollama is unavailable, the command downloads only.
+   To try another installed model without editing the configuration, run e.g.:
+
+   ```powershell
+   .\run.bat intelligence --model qwen3:1.7b --check-model
+   .\run.bat intelligence RELIANCE --model qwen3:1.7b --cached-only --max-documents 1
+   ```
+
+   Each model gets its own analysis cache, so switching models does not overwrite earlier insights.
+   The temporary `--model` override does not change the Excel/viewer selection: set
+   `intelligence.model` in `config.json` to the desired model before regenerating the report.
+   Only compare models on the same cached PDFs and check the extracted statements against the source.
 5. Run `.\run.bat` to regenerate the workbook, then open **Intelligence**
    in Excel or `.\run.bat viewer` at [localhost](http://127.0.0.1:8766/).
 

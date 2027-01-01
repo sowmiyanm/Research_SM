@@ -1,5 +1,6 @@
 """Offline fixtures exercise the filing research flow; no paid data/model needed."""
 import io
+import json
 import tempfile
 import unittest
 from datetime import date
@@ -110,6 +111,72 @@ class FilingResearch(unittest.TestCase):
                 fi.process(data,ex,['TEST'],'fixture',td,date(2026,1,1),10)
             self.assertEqual(doc['status'],'Analysis failed');self.assertEqual(ex.download.call_count,1)
             self.assertTrue((Path(td)/(doc['sha256']+'.pdf')).exists())
+
+
+
+class ModelConfiguration(unittest.TestCase):
+    def test_default_config_and_override(self):
+        config = json.loads((fi.HERE / 'config.json').read_text(encoding='utf-8'))
+        self.assertEqual(fi.configured_model({}), 'qwen3:4b')
+        self.assertEqual(fi.configured_model(config), 'qwen3:4b')
+        self.assertEqual(fi.configured_model({'intelligence': {'model': 'other:7b'}}), 'other:7b')
+        self.assertEqual(fi.configured_model(config, 'other:7b'), 'other:7b')
+        with self.assertRaises(ValueError):
+            fi.configured_model(config, ' ')
+
+    @patch('requests.post')
+    @patch('requests.get')
+    def test_check_model_uses_selected_tag_and_real_request_format(self, get, post):
+        get.return_value.json.return_value = {'models': [{'name': 'other:7b'}]}
+        evidence = dict(INSIGHT, topic='Revenue/profit guidance',
+                        quote='We expect revenue growth of 12 percent in FY27.')
+        post.return_value.json.return_value = {'message': {'content': json.dumps({'insights': [evidence]})}}
+        with patch.object(fi, 'read_cache') as cache, patch.object(fi, 'discover') as discover:
+            self.assertEqual(fi.main(['--model', 'other:7b', '--check-model']), 0)
+            cache.assert_not_called()
+            discover.assert_not_called()
+        get.assert_called_once_with(fi.OLLAMA_URL + '/api/tags', timeout=5)
+        self.assertEqual(post.call_args.args[0], fi.OLLAMA_URL + '/api/chat')
+        payload = post.call_args.kwargs['json']
+        self.assertEqual(payload['model'], 'other:7b')
+        self.assertEqual(payload['format'], fi.SCHEMA)
+        self.assertFalse(payload['stream'])
+
+    @patch('requests.post')
+    @patch('requests.get')
+    def test_check_model_rejects_missing_or_invalid_outputs(self, get, post):
+        get.return_value.json.return_value = {'models': []}
+        self.assertEqual(fi.main(['--check-model']), 1)
+        post.assert_not_called()
+        get.return_value.json.return_value = {'models': [{'name': 'qwen3:4b'}]}
+        post.return_value.json.return_value = {'message': {'content': '{"insights": []}'}}
+        self.assertEqual(fi.main(['--check-model']), 1)
+
+    def test_model_switch_reuses_pdf_but_separates_insights_and_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            data = fi.read_cache(td)
+            data['documents'][fi.document_key(DOC)] = {**DOC, 'status': 'Pending download'}
+            ex = Mock()
+            ex.download.return_value = (fixture_pdf_bytes, DOC['url'])
+            with patch.object(fi, 'analyze', side_effect=lambda d,p,m: fi_analyze(
+                    d,p,m,lambda *args: {'insights':[INSIGHT]})) as analyze:
+                for model in ('qwen3:4b', 'other:7b', 'qwen3:4b'):
+                    fi.process(data, ex, ['TEST'], model, td, date(2026,1,1), 1)
+                self.assertEqual(analyze.call_count, 2)
+                self.assertEqual(ex.download.call_count, 1)
+            self.assertEqual(len(data['analyses']), 2)
+            with patch.object(fi, 'analyze', side_effect=ValueError('invalid output')):
+                fi.process(data, ex, ['TEST'], 'failed:7b', td, date(2026,1,1), 1)
+            self.assertEqual(next(sheet.rows(data, 'failed:7b', ['TEST']))[4], 'Analysis failed')
+            self.assertEqual(next(sheet.rows(data, 'not-run:7b', ['TEST']))[4],
+                             'Analysis pending for configured model')
+            for model in ('qwen3:4b', 'other:7b'):
+                wb = Workbook()
+                with patch.object(fi, 'selected', return_value=['TEST']):
+                    ws = sheet.build(wb, {'intelligence': {'model': model}}, td)
+                self.assertIn(model, ws['A2'].value)
+                self.assertTrue(ws['M4'].value.startswith(model + ' |'))
+                wb.close()
 
 
 fi_analyze=fi.analyze
